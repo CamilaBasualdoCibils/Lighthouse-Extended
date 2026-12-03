@@ -129,8 +129,8 @@ void FilterTexture(IRenderDevice& device, SceneTextureGPU& target,
   } views{device,{}};
   auto size=target.sourceImage->resolution;
   const auto count=target.sourceImage->mipLevels;
-  commands->ImageBarrier({.image=target.image,.oldLayout=ImageLayout::Undefined,.newLayout=ImageLayout::ColorAttachment,
-      .subresource={ImageAspect::Color,0,count,0,1}});
+  commands->PipelineBarrier({.imageBarriers = std::array{ImageBarrierDesc{.image=target.image,.oldLayout=ImageLayout::Undefined,.newLayout=ImageLayout::ColorAttachment,
+      .subresource={ImageAspect::Color,0,count,0,1}}}});
   for (unsigned mip=0;mip<count;++mip) {
     auto set=std::make_shared<Bindings>();set->device=&device;
     // Parameters are distinct per draw: descriptors resolve at submission time.
@@ -148,11 +148,11 @@ void FilterTexture(IRenderDevice& device, SceneTextureGPU& target,
     commands->Draw(PrimitiveTopology::TriangleList,3,0);commands->EndRendering();
     sets.push_back(std::move(set));size={std::max(1u,size.x/2),std::max(1u,size.y/2)};
   }
-  commands->ImageBarrier({.image=target.image,.oldLayout=ImageLayout::ColorAttachment,.newLayout=ImageLayout::ShaderReadOnly,
-      .subresource={ImageAspect::Color,0,count,0,1}});
-  commands->MemoryBarrier({.srcStageMask=PipelineStage::ColorAttachmentOutput,
+  commands->PipelineBarrier({.imageBarriers = std::array{ImageBarrierDesc{.image=target.image,.oldLayout=ImageLayout::ColorAttachment,.newLayout=ImageLayout::ShaderReadOnly,
+      .subresource={ImageAspect::Color,0,count,0,1}}}});
+  commands->PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{.srcStageMask=PipelineStage::ColorAttachmentOutput,
     .srcAccessMask=PipelineAccess::ColorAttachmentWrite,.dstStageMask=PipelineStage::FragmentShader,
-    .dstAccessMask=PipelineAccess::ShaderSampledRead});
+    .dstAccessMask=PipelineAccess::ShaderSampledRead}}});
   commands->End();
   const auto fence=device.CreateFence();
   try { queue->Submit(*commands,fence);if (!device.WaitForFence(fence)) throw std::runtime_error("IBL filtering wait failed"); }
@@ -295,9 +295,9 @@ void HDRISkyProvider::BuildSky(RenderFeatureContext& ctx, RenderFeatureResult& o
         const std::array matrices{glm::inverse(camera.projection),glm::inverse(Mat4(glm::mat3(camera.view)))};
         WriteRetiredHostBuffer(*state->device,state->frame,std::as_bytes(std::span(matrices)));
         auto& commands=*execute.commandList;
-        commands.MemoryBarrier({.srcStageMask=PipelineStage::ColorAttachmentOutput,
+        commands.PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{.srcStageMask=PipelineStage::ColorAttachmentOutput,
           .srcAccessMask=PipelineAccess::ColorAttachmentWrite,.dstStageMask=PipelineStage::ColorAttachmentOutput,
-          .dstAccessMask=PipelineAccess::ColorAttachmentWrite});
+          .dstAccessMask=PipelineAccess::ColorAttachmentWrite}}});
         commands.BeginRendering({.colorAttachment=resources.get<RenderGraphImage>(data.color).viewHandle,
           .width=camera.resolution.x,.height=camera.resolution.y});
         commands.BindPipeline(state->pipeline); commands.BindDescriptorSet(0,state->set);

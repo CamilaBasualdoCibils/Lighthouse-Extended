@@ -298,13 +298,12 @@ void TestTexturedWorld(std::unique_ptr<IRenderDevice> device,
                     .srcOffsets = {{{0, 0, 0}, {128, 72, 1}}},
                     .dstSubresource = {ImageAspect::Color, 0, 0, 1},
                     .dstOffsets = {{{0, 0, 0}, {128, 72, 1}}}};
-                execute.commandList->MemoryBarrier(
-                    {.srcStageMask = {PipelineStage::ColorAttachmentOutput,
+                execute.commandList->PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{.srcStageMask = {PipelineStage::ColorAttachmentOutput,
                                       PipelineStage::Transfer},
                      .srcAccessMask = {PipelineAccess::ColorAttachmentWrite,
                                        PipelineAccess::TransferWrite},
                      .dstStageMask = PipelineStage::Transfer,
-                     .dstAccessMask = PipelineAccess::TransferRead});
+                     .dstAccessMask = PipelineAccess::TransferRead}}});
                 const auto& source=resources.get<RenderGraphImage>(data.image);
                 const auto& destination=resources.get<ImportedRenderGraphImage>(data.output);
                 TransitionImage(*execute.commandList,source.handle,source.layout,ImageLayout::TransferSource,source.subresource);

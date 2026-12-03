@@ -411,8 +411,7 @@ vec2 ForwardEnvironmentBRDF(float nv,float roughness){return vec2(0);}
                    state->sampler}});
           state->device.UpdateDescriptorSet(bindings->images, imageWrites);
           auto& commands = *execute.commandList;
-          commands.MemoryBarrier(
-              {.srcStageMask = {PipelineStage::ColorAttachmentOutput,
+          commands.PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{.srcStageMask = {PipelineStage::ColorAttachmentOutput,
                                 PipelineStage::LateFragmentTests,
                                 PipelineStage::EarlyFragmentTests},
                .srcAccessMask = {PipelineAccess::ColorAttachmentWrite,
@@ -420,7 +419,7 @@ vec2 ForwardEnvironmentBRDF(float nv,float roughness){return vec2(0);}
                .dstStageMask = {PipelineStage::FragmentShader,
                                 PipelineStage::ColorAttachmentOutput},
                .dstAccessMask = {PipelineAccess::ShaderSampledRead,
-                                 PipelineAccess::ColorAttachmentWrite}});
+                                 PipelineAccess::ColorAttachmentWrite}}}});
           commands.BeginRendering(
               {.colorAttachment =
                    resources.get<RenderGraphImage>(data.color).viewHandle,

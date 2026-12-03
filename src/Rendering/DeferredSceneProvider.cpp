@@ -133,8 +133,7 @@ void SceneDeferredRenderProvider::BuildGraph(DeferredRenderContext& context)
             attachments.push_back(
                 resources.get<RenderGraphImage>(image).viewHandle);
           auto& commands = *execute.commandList;
-          commands.MemoryBarrier(
-              {.srcStageMask = {PipelineStage::ColorAttachmentOutput,
+          commands.PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{.srcStageMask = {PipelineStage::ColorAttachmentOutput,
                                 PipelineStage::EarlyFragmentTests,
                                 PipelineStage::LateFragmentTests},
                .srcAccessMask = {PipelineAccess::ColorAttachmentWrite,
@@ -145,7 +144,7 @@ void SceneDeferredRenderProvider::BuildGraph(DeferredRenderContext& context)
                .dstAccessMask = {PipelineAccess::ColorAttachmentRead,
                                  PipelineAccess::ColorAttachmentWrite,
                                  PipelineAccess::DepthStencilAttachmentRead,
-                                 PipelineAccess::DepthStencilAttachmentWrite}});
+                                 PipelineAccess::DepthStencilAttachmentWrite}}}});
           commands.BeginRendering(
               {.depthAttachment =
                    resources.get<RenderGraphImage>(data.depth).viewHandle,

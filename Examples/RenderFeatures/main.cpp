@@ -72,11 +72,10 @@ public:
                                      .width = viewport.width,
                                      .height = viewport.height});
             commands.EndRendering();
-            commands.MemoryBarrier(
-                {.srcStageMask = PipelineStage::ColorAttachmentOutput,
+            commands.PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{.srcStageMask = PipelineStage::ColorAttachmentOutput,
                  .srcAccessMask = PipelineAccess::ColorAttachmentWrite,
                  .dstStageMask = PipelineStage::Transfer,
-                 .dstAccessMask = PipelineAccess::TransferRead});
+                 .dstAccessMask = PipelineAccess::TransferRead}}});
             TransitionImage(commands,blank.handle,blank.layout,ImageLayout::TransferSource,blank.subresource);
             TransitionImage(commands,destination.currentImage,destination.layout,ImageLayout::TransferDestination);
             commands.BlitImage(
@@ -157,7 +156,7 @@ public:
          .height = 1080,
          .swapchainFormats = {Lighthouse::SwapchainFormat::HDR10,
                               Lighthouse::SwapchainFormat::ScRGB,
-                              Lighthouse::SwapchainFormat::SRGB},.ImGuiHost=true});
+                              Lighthouse::SwapchainFormat::SRGB}});
 
     const auto technique = composer.AddTechnique<Renderer>(&composer);
     m_renderer = composer.GetTechnique<Renderer>(technique);

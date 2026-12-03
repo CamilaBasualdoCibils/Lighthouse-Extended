@@ -168,9 +168,9 @@ void TestMaterialPixels(
       device.CreateImageView({.image = depth, .format = ImageFormat::Depth24Stencil8});
   auto commands = device.CreateCommandList(0);
   commands->Begin();
-  for(auto attribute:attributes) commands->ImageBarrier({.image=attribute,.oldLayout=ImageLayout::Undefined,.newLayout=ImageLayout::ColorAttachment});
-  commands->ImageBarrier({.image=depth,.oldLayout=ImageLayout::Undefined,.newLayout=ImageLayout::DepthStencilAttachment,
-      .subresource={{ImageAspect::Depth,ImageAspect::Stencil},0,1,0,1}});
+  for(auto attribute:attributes) commands->PipelineBarrier({.imageBarriers = std::array{ImageBarrierDesc{.image=attribute,.oldLayout=ImageLayout::Undefined,.newLayout=ImageLayout::ColorAttachment}}});
+  commands->PipelineBarrier({.imageBarriers = std::array{ImageBarrierDesc{.image=depth,.oldLayout=ImageLayout::Undefined,.newLayout=ImageLayout::DepthStencilAttachment,
+      .subresource={{ImageAspect::Depth,ImageAspect::Stencil},0,1,0,1}}}});
   commands->BeginRendering({.depthAttachment = depthView,
                             .clearColor = true, .clearDepth = true,
                             .width = 128, .height = 128, .colorAttachments = views,.stencilAttachment=depthView});
@@ -197,8 +197,8 @@ void TestMaterialPixels(
   {
   commands->Clear();
   commands->Begin();
-  commands->ImageBarrier({.image=image,.oldLayout=ImageLayout::Undefined,.newLayout=ImageLayout::ColorAttachment});
-  for(auto attribute:attributes) commands->ImageBarrier({.image=attribute,.oldLayout=ImageLayout::ColorAttachment,.newLayout=ImageLayout::ShaderReadOnly});
+  commands->PipelineBarrier({.imageBarriers = std::array{ImageBarrierDesc{.image=image,.oldLayout=ImageLayout::Undefined,.newLayout=ImageLayout::ColorAttachment}}});
+  for(auto attribute:attributes) commands->PipelineBarrier({.imageBarriers = std::array{ImageBarrierDesc{.image=attribute,.oldLayout=ImageLayout::ColorAttachment,.newLayout=ImageLayout::ShaderReadOnly}}});
   commands->BeginRendering({.colorAttachment = view, .depthAttachment = depthView,
       .clearColor = true, .width = 128, .height = 128,.stencilAttachment=depthView});
   commands->BindPipeline(lighting.pipeline);
@@ -217,8 +217,8 @@ void TestMaterialPixels(
       .srcSubresource={ImageAspect::Color,0,0,1}, .srcOffsets={{{0,0,0},{128,128,1}}},
       .dstSubresource={ImageAspect::Color,0,0,1}, .dstOffsets={{{0,0,0},{128,128,1}}}};
   const auto source=material->model==SurfaceModel::Lit ? attributes.front() : image;
-  commands->ImageBarrier({.image=source,.oldLayout=ImageLayout::ColorAttachment,.newLayout=ImageLayout::TransferSource});
-  commands->ImageBarrier({.image=readback,.oldLayout=ImageLayout::Undefined,.newLayout=ImageLayout::TransferDestination});
+  commands->PipelineBarrier({.imageBarriers = std::array{ImageBarrierDesc{.image=source,.oldLayout=ImageLayout::ColorAttachment,.newLayout=ImageLayout::TransferSource}}});
+  commands->PipelineBarrier({.imageBarriers = std::array{ImageBarrierDesc{.image=readback,.oldLayout=ImageLayout::Undefined,.newLayout=ImageLayout::TransferDestination}}});
   commands->BlitImage(source,readback,region,ImageFilter::Nearest);
   commands->End();
   SubmitAndWait(device, *commands);

@@ -112,11 +112,10 @@ void ResolveSceneColor(RenderFeatureContext& frame, RenderFeatureResult& output)
                                                               state->sampler}}};
           device.UpdateDescriptorSet(set->set, writes);
           auto& commands = *execute.commandList;
-          commands.MemoryBarrier(
-              {.srcStageMask = PipelineStage::ColorAttachmentOutput,
+          commands.PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{.srcStageMask = PipelineStage::ColorAttachmentOutput,
                .srcAccessMask = PipelineAccess::ColorAttachmentWrite,
                .dstStageMask = PipelineStage::FragmentShader,
-               .dstAccessMask = PipelineAccess::ShaderSampledRead});
+               .dstAccessMask = PipelineAccess::ShaderSampledRead}}});
           commands.BeginRendering({.colorAttachment = encoded.viewHandle,
                                    .width = source.viewport.width,
                                    .height = source.viewport.height});
@@ -148,11 +147,10 @@ void ResolveSceneColor(RenderFeatureContext& frame, RenderFeatureResult& output)
           case RenderTargetKind::Image: {const auto& image=resources.get<RenderGraphImage>(data.destination);TransitionImage(commands,image.handle,image.layout,ImageLayout::TransferDestination,image.subresource);break;}
           }
           const auto& v = target.viewport;
-          commands.MemoryBarrier(
-              {.srcStageMask = PipelineStage::ColorAttachmentOutput,
+          commands.PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{.srcStageMask = PipelineStage::ColorAttachmentOutput,
                .srcAccessMask = PipelineAccess::ColorAttachmentWrite,
                .dstStageMask = PipelineStage::Transfer,
-               .dstAccessMask = PipelineAccess::TransferRead});
+               .dstAccessMask = PipelineAccess::TransferRead}}});
           commands.BlitImage(
               encoded.handle, destination,
               {.srcSubresource = {ImageAspect::Color, 0, 0, 1},

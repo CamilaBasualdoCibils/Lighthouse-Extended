@@ -131,8 +131,7 @@ void SceneForwardRenderProvider::BuildGraph(ForwardRenderContext& ctx)
           auto& commands = *execute.commandList;
           // Preserve attachments written by the clear pass or an earlier
           // provider.
-          commands.MemoryBarrier(
-              {.srcStageMask = {PipelineStage::ColorAttachmentOutput,
+          commands.PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{.srcStageMask = {PipelineStage::ColorAttachmentOutput,
                                 PipelineStage::EarlyFragmentTests,
                                 PipelineStage::LateFragmentTests},
                .srcAccessMask = {PipelineAccess::ColorAttachmentWrite,
@@ -143,7 +142,7 @@ void SceneForwardRenderProvider::BuildGraph(ForwardRenderContext& ctx)
                .dstAccessMask = {PipelineAccess::ColorAttachmentRead,
                                  PipelineAccess::ColorAttachmentWrite,
                                  PipelineAccess::DepthStencilAttachmentRead,
-                                 PipelineAccess::DepthStencilAttachmentWrite}});
+                                 PipelineAccess::DepthStencilAttachmentWrite}}}});
           commands.BeginRendering(
               {.colorAttachment =
                    resources.get<RenderGraphImage>(data.color).viewHandle,

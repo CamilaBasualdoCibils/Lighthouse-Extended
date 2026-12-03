@@ -126,11 +126,10 @@ void main(){ivec2 p=ivec2(gl_FragCoord.xy);color=vec4(length(texelFetch(motion,p
                     state->sampler}};
           state->device.UpdateDescriptorSet(set, writes);
           auto& commands = *execute.commandList;
-          commands.MemoryBarrier(
-              {.srcStageMask = PipelineStage::ColorAttachmentOutput,
+          commands.PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{.srcStageMask = PipelineStage::ColorAttachmentOutput,
                .srcAccessMask = PipelineAccess::ColorAttachmentWrite,
                .dstStageMask = PipelineStage::FragmentShader,
-               .dstAccessMask = PipelineAccess::ShaderSampledRead});
+               .dstAccessMask = PipelineAccess::ShaderSampledRead}}});
           commands.BeginRendering(
               {.colorAttachment =
                    resources.get<ImportedRenderGraphImage>(data.diagnostic)

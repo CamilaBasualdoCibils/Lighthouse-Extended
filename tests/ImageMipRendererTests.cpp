@@ -81,7 +81,7 @@ void main(){color=vec4(textureLod(source,gl_FragCoord.xy/vec2(64,32),settings.va
   state.pipeline=device.CreatePipeline({.vertexShader=state.vertex,.fragmentShader=state.fragment,
     .colorFormats={ImageFormat::RGBA8},.layout=state.layout});
   auto commands=device.CreateCommandList(0);commands->Begin();
-  commands->ImageBarrier({.image=state.image,.oldLayout=ImageLayout::Undefined,.newLayout=ImageLayout::ColorAttachment});
+  commands->PipelineBarrier({.imageBarriers = std::array{ImageBarrierDesc{.image=state.image,.oldLayout=ImageLayout::Undefined,.newLayout=ImageLayout::ColorAttachment}}});
   commands->BeginRendering({.colorAttachment=state.view,.width=64,.height=32});
   commands->BindPipeline(state.pipeline);commands->BindDescriptorSet(0,state.set);
   commands->Draw(PrimitiveTopology::TriangleList,3,0);commands->EndRendering();commands->End();

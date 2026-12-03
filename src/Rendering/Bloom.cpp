@@ -237,11 +237,10 @@ void Bloom::BuildBloom(RenderFeatureContext& frame, RenderFeatureResult& output)
                                                    sizeof(BloomParameters)}}};
           gpu.device.UpdateDescriptorSet(state->set, writes);
           auto& commands = *execute.commandList;
-          commands.MemoryBarrier(
-              {.srcStageMask = PipelineStage::ColorAttachmentOutput,
+          commands.PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{.srcStageMask = PipelineStage::ColorAttachmentOutput,
                .srcAccessMask = PipelineAccess::ColorAttachmentWrite,
                .dstStageMask = PipelineStage::FragmentShader,
-               .dstAccessMask = PipelineAccess::ShaderSampledRead});
+               .dstAccessMask = PipelineAccess::ShaderSampledRead}}});
           commands.BeginRendering(
               {.colorAttachment =
                    resources.get<RenderGraphImage>(data.output).viewHandle,
