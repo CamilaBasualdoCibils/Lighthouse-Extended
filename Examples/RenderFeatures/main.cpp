@@ -2,7 +2,7 @@
 #include "Lighthouse/Extended/Editor/RendererTool.hpp"
 #include "Lighthouse/Extended/Editor/EntitySystemTool.hpp"
 #include "Lighthouse/Extended/Resources/Resource.hpp"
-#include <Lighthouse/Backends/Input/GLFW/GLFWInputBackend.hpp>
+#include <Lighthouse/Backends/IO/GLFW/GLFWBackend.hpp>
 #include <Lighthouse/Engine/Engine.hpp>
 #include <Lighthouse/Extended/Rendering/ForwardRendering.hpp>
 #include <Lighthouse/Extended/Rendering/DeferredRendering.hpp>
@@ -255,7 +255,7 @@ private:
   void SetupInput()
   {
     auto& input = GetInputSystem();
-    auto& backend = input.GetBackend<GLFWInputBackend>();
+    auto& backend = GetIOSystem().GetBackend<GLFWBackend>();
     const auto window =
         GetRenderer().GetView<WindowView>(m_window)->GetWindow()->Handle();
     const auto keyboards = backend.EnumerateKeyboards();
@@ -407,7 +407,7 @@ int main()
       .name = "Lighthouse Extended Render Features Example",
       .graphics = {.selection = Lighthouse::BackendSelection::FirstAvailable},
   };
-  config.AddInputBackend<Lighthouse::GLFWInputBackend>();
+  config.AddIOBackend<Lighthouse::GLFWBackend>();
 #ifdef RENDER_FEATURES_EXAMPLE_VULKAN
   config.AddRenderBackend<Lighthouse::VulkanBackend>();
 #endif

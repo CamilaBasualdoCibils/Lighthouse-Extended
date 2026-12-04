@@ -31,6 +31,7 @@ struct ForwardRenderContext
   DescriptorSetLayoutHandle indirectLayout{};
   DescriptorSetHandle indirectSet{};
   std::shared_ptr<ForwardRenderServices> rendering;
+  std::uint32_t viewMask{};
 };
 class IForwardPreparationProvider : public virtual IForwardProvider
 {
@@ -40,6 +41,10 @@ public:
 class IForwardGeometryProvider : public virtual IForwardProvider
 {
 public:
+  virtual bool SupportsMultiview() const noexcept
+  {
+    return false;
+  }
   virtual void BuildGraph(ForwardRenderContext&) = 0;
 };
 // Supplies incident-light data at set 2/binding 0 and ForwardLightCount,
@@ -95,6 +100,16 @@ class ForwardRenderFeature : public IRenderFeature,
                              protected RenderProviderOwnership
 {
 public:
+  // Opt-in stereo opaque batching; unsupported devices/providers/extents use
+  // per-eye rendering.
+  void SetMultiviewEnabled(bool enabled)
+  {
+    if (m_multiview != enabled)
+    {
+      m_multiview = enabled;
+      ++m_revision;
+    }
+  }
   template <class T, class... Args>
     requires std::derived_from<T, IForwardPreparationProvider>
   T& AddForwardPreparationProvider(Args&&... args)
@@ -158,6 +173,7 @@ protected:
   virtual void BuildLightAssignment(ForwardRenderContext&) {}
 
 private:
+  bool m_multiview{false};
   std::vector<std::shared_ptr<IForwardPreparationProvider>> m_preparation;
   std::shared_ptr<ForwardRenderServices> m_rendering;
   std::shared_ptr<IForwardEnvironmentProvider> m_environment;

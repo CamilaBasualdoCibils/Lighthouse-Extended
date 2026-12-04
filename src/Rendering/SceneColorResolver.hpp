@@ -3,4 +3,5 @@
 namespace Lighthouse
 {
 void ResolveSceneColor(RenderFeatureContext&, RenderFeatureResult&);
+void ResolveForwardSceneColor(RenderFeatureContext&, RenderFeatureResult&);
 }

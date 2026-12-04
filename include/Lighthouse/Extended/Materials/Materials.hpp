@@ -35,6 +35,7 @@ struct SceneMaterialShaderOptions
   bool enabled{};
   bool bindless{};
   std::uint32_t textureCount{1};
+  std::uint32_t viewCount{1};
 };
 enum class MaterialRenderPath { Forward, Deferred, RayTracing };
 struct CompiledMaterialShaders

@@ -1,3 +1,4 @@
+#include "ImageLayerViews.hpp"
 #include "ImageUpload.hpp"
 #include <Lighthouse/Extended/Rendering/EnvironmentProviders.hpp>
 #include <Lighthouse/Extended/Rendering/ForwardRendering.hpp>
@@ -286,11 +287,13 @@ void HDRISkyProvider::BuildSky(RenderFeatureContext& ctx, RenderFeatureResult& o
       DescriptorWrite{.binding=1, .resource=DescriptorBufferInfo{state->frame,0,sizeof(Mat4)*2}}};
     device.UpdateDescriptorSet(state->set,writes);
     struct Data { RenderGraphResource color, radiance; };
+    auto layers=std::make_shared<Detail::ImageLayerViews>(device);
+    const auto target=output.color[view];
     const auto& pass = ctx.technique.graph.AddPass<Data>("HDRI sky",
       [color=output.color[view].image,input](RenderGraph::Builder& builder,Data& data) {
         data.radiance=builder.Read(input); data.color=builder.Write(builder.Read(color));
       },
-      [state,texture,family=ctx.family,view](const Data& data,FrameGraphPassResources& resources,RenderGraphExecutePassContext& execute) {
+      [state,texture,family=ctx.family,view,target,layers](const Data& data,FrameGraphPassResources& resources,RenderGraphExecutePassContext& execute) {
         const auto& camera=family->views[view];
         const std::array matrices{glm::inverse(camera.projection),glm::inverse(Mat4(glm::mat3(camera.view)))};
         WriteRetiredHostBuffer(*state->device,state->frame,std::as_bytes(std::span(matrices)));
@@ -298,12 +301,13 @@ void HDRISkyProvider::BuildSky(RenderFeatureContext& ctx, RenderFeatureResult& o
         commands.PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{.srcStageMask=PipelineStage::ColorAttachmentOutput,
           .srcAccessMask=PipelineAccess::ColorAttachmentWrite,.dstStageMask=PipelineStage::ColorAttachmentOutput,
           .dstAccessMask=PipelineAccess::ColorAttachmentWrite}}});
-        commands.BeginRendering({.colorAttachment=resources.get<RenderGraphImage>(data.color).viewHandle,
+        commands.BeginRendering({.colorAttachment=layers->Get(resources.get<RenderGraphImage>(data.color),target.arrayLayer),
           .width=camera.resolution.x,.height=camera.resolution.y});
         commands.BindPipeline(state->pipeline); commands.BindDescriptorSet(0,state->set);
         commands.Draw(PrimitiveTopology::TriangleList,3,0); commands.EndRendering();
       });
-    output.color[view].image=pass.color;
+    const auto previous=output.color[view].image;
+    for(auto& color:output.color) if(color.image==previous) color.image=pass.color;
   }
 }
 struct HDRIIndirectLightingProvider::Impl

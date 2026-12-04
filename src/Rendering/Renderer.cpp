@@ -88,6 +88,14 @@ void Renderer::Update(float deltaTime)
       view->m_feature->Update(ctx);
   }
 }
+void Renderer::PrepareFrame()
+{
+  for (const auto& view : m_views) {
+    view->Refresh();
+    if (view->NeedsRebuild())
+      throw std::logic_error("View topology changed after output acquisition; rebuild before rendering");
+  }
+}
 bool Renderer::NeedsRebuild() const noexcept
 {
   return m_topologyChanged ||

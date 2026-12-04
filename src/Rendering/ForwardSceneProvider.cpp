@@ -1,6 +1,6 @@
+#include "ImageLayerViews.hpp"
 #include <Lighthouse/Extended/Rendering/ForwardRendering.hpp>
 #include <Lighthouse/Extended/Rendering/SceneProvider.hpp>
-
 #include <algorithm>
 
 namespace Lighthouse
@@ -11,13 +11,11 @@ void SceneForwardRenderProvider::BuildGraph(ForwardRenderContext& ctx)
     throw std::logic_error("Forward feature did not supply rendering services");
   ctx.rendering->BeginGeometry(ctx);
   auto& device = ctx.frame.technique.device;
-  const auto instances = m_scene->GetInstances();
-  const auto importBuffer = [&](const char* name, BufferHandle handle)
+  auto importBuffer = [&](const char* name, BufferHandle handle)
   {
-    const auto description = device.GetBufferDesc(handle);
+    const auto desc = device.GetBufferDesc(handle);
     return ctx.frame.technique.graph.Import(
-        name,
-        ImportedRenderGraphBuffer::Desc{description->size, description->usage},
+        name, ImportedRenderGraphBuffer::Desc{desc->size, desc->usage},
         ImportedRenderGraphBuffer{handle});
   };
   struct Draw
@@ -30,76 +28,112 @@ void SceneForwardRenderProvider::BuildGraph(ForwardRenderContext& ctx)
     GraphicsPipelineHandle pipeline;
     std::vector<RenderGraphResource> resources;
   };
-  for (std::size_t view = 0; view < ctx.frame.family->views.size(); ++view)
+  std::vector<Draw> scene;
+  for (const auto& instance : m_scene->GetInstances())
+  {
+    Draw draw;
+    draw.entity = instance.entity;
+    draw.mesh = m_scene->GetMesh(device, instance.mesh);
+    draw.source = m_scene->GetMaterial(device, instance.material);
+    draw.material = ctx.rendering->GetMaterial(draw.source);
+    draw.resources = {
+        importBuffer("Forward mesh vertices", draw.mesh->vertices),
+        importBuffer("Forward mesh indices", draw.mesh->indices)};
+    for (const auto& [_, texture] : draw.source->resolvedTextures)
+    {
+      const auto image = texture->sourceImage;
+      draw.resources.push_back(ctx.frame.technique.graph.Import(
+          "Forward material texture",
+          ImportedRenderGraphImage::Desc{image->resolution.x,
+                                         image->resolution.y, image->format,
+                                         ImageUsage::Sampled},
+          ImportedRenderGraphImage{
+              texture->view,
+              texture->image,
+              {ImageAspect::Color, 0, image->mipLevels, 0, 1},
+              ImageLayout::ShaderReadOnly}));
+    }
+    scene.push_back(std::move(draw));
+  }
+  // mode: opaque/masked, blended, or all. Transparent sorting stays
+  // eye-specific.
+  auto emit =
+      [&](std::uint32_t mask, std::size_t first, std::uint32_t count, int mode)
   {
     std::vector<Draw> draws;
-    for (const auto& instance : instances)
+    for (auto draw : scene)
     {
-      Draw draw;
-      draw.entity = instance.entity;
-      draw.mesh = m_scene->GetMesh(device, instance.mesh);
-      const auto material = m_scene->GetMaterial(device, instance.material);
-      draw.source = material;
-      draw.material = ctx.rendering->GetMaterial(material);
+      const bool blend =
+          draw.source->data.alphaMode == MaterialAsset::AlphaMode::Blend;
+      if ((mode == 0 && blend) || (mode == 1 && !blend))
+        continue;
       draw.index = draws.size();
-      draw.resources = {
-          importBuffer("Forward mesh vertices", draw.mesh->vertices),
-          importBuffer("Forward mesh indices", draw.mesh->indices)};
-      for (const auto& [_, texture] : material->resolvedTextures)
-      {
-        const auto size = texture->sourceImage->resolution;
-        draw.resources.push_back(ctx.frame.technique.graph.Import(
-            "Forward material texture",
-            ImportedRenderGraphImage::Desc{size.x, size.y, texture->sourceImage->format,
-                                           ImageUsage::Sampled},
-            ImportedRenderGraphImage{texture->view, texture->image,
-                {ImageAspect::Color, 0, texture->sourceImage->mipLevels, 0, 1},ImageLayout::ShaderReadOnly}));
-      }
       draws.push_back(std::move(draw));
     }
+    if (draws.empty())
+      return;
     std::vector<std::shared_ptr<const MaterialInstance>> materials;
-    for (const auto& draw : draws) materials.push_back(draw.material);
-    auto bindings = std::make_shared<SceneBindings>(device, materials);
-    for (auto& draw : draws) draw.pipeline=ctx.rendering->GetPipeline(draw.mesh->layout, draw.source, *bindings);
-    struct LightingSet {
+    for (const auto& draw : draws)
+      materials.push_back(draw.material);
+    auto bindings = std::make_shared<SceneBindings>(device, materials, count);
+    for (auto& draw : draws)
+      draw.pipeline = ctx.rendering->GetPipeline(draw.mesh->layout, draw.source,
+                                                 *bindings, mask);
+    struct LightSet
+    {
       IRenderDevice& device;
       DescriptorSetHandle set;
-      ~LightingSet() { if(set) device.DestroyDescriptorSet(set); }
+      ~LightSet()
+      {
+        if (set)
+          device.DestroyDescriptorSet(set);
+      }
     };
-    auto lightSet=std::shared_ptr<LightingSet>(new LightingSet{device,ctx.rendering->CreateLightingSet(ctx.lightingBuffer)});
-    std::vector<RenderGraphResource> globals;
-    for(auto buffer : bindings->Buffers()) globals.push_back(importBuffer("Forward scene table",buffer));
+    auto lights = std::shared_ptr<LightSet>(new LightSet{
+        device, ctx.rendering->CreateLightingSet(ctx.lightingBuffer)});
+    std::vector<RenderGraphResource> globals = ctx.lights;
+    for (auto buffer : bindings->Buffers())
+      globals.push_back(importBuffer("Forward scene table", buffer));
+    auto layers = std::make_shared<Detail::ImageLayerViews>(device);
     struct Data
     {
       RenderGraphResource color, depth;
       std::vector<Draw> draws;
-      std::vector<RenderGraphResource> lights;
     };
-    const auto color = ctx.output.color[view].image;
-    const auto depth =
-        ctx.output.auxiliary.at(ForwardSemantics::Depth)[view].image;
+    const auto color = ctx.output.color[first],
+               depth = ctx.output.auxiliary.at(ForwardSemantics::Depth)[first];
     const auto& pass = ctx.frame.technique.graph.AddPass<Data>(
-        "Forward scene geometry",
+        mask        ? "Forward multiview scene geometry"
+        : mode == 1 ? "Forward eye transparency"
+                    : "Forward scene geometry",
         [color, depth, draws = std::move(draws),
-         lights = ctx.lights, globals](RenderGraph::Builder& builder, Data& data)
+         globals](RenderGraph::Builder& builder, Data& data)
         {
-          data.color = builder.Write(builder.Read(color));
-          data.depth = builder.Write(builder.Read(depth));
+          data.color = builder.Write(builder.Read(color.image));
+          data.depth = builder.Write(builder.Read(depth.image));
           data.draws = draws;
           for (auto& draw : data.draws)
             for (auto& resource : draw.resources)
               resource = builder.Read(resource);
-          for (auto resource : lights) data.lights.push_back(builder.Read(resource));
-          for (auto resource : globals) data.lights.push_back(builder.Read(resource));
+          for (auto resource : globals)
+            builder.Read(resource);
         },
         [store = m_scene, services = ctx.rendering, family = ctx.frame.family,
-         view, bindings, lightSet](const Data& data, FrameGraphPassResources& resources,
-               RenderGraphExecutePassContext& execute)
+         first, count, mask, color, depth, bindings, lights,
+         layers](const Data& data, FrameGraphPassResources& resources,
+                 RenderGraphExecutePassContext& execute)
         {
-          const auto& camera = family->views[view];
+          if (!family->active)
+            return;
+          const auto& camera = family->views[first];
           std::vector<const Draw*> sorted;
           for (const auto& draw : data.draws)
-            sorted.push_back(&draw);
+          {
+            const auto* mesh =
+                store->GetScene().Registry().try_get<MeshRender>(draw.entity);
+            if (mesh && mesh->visible)
+              sorted.push_back(&draw);
+          }
           std::stable_sort(
               sorted.begin(), sorted.end(),
               [&](const Draw* a, const Draw* b)
@@ -112,69 +146,111 @@ void SceneForwardRenderProvider::BuildGraph(ForwardRenderContext& ctx)
                   return !ablend;
                 if (ablend)
                 {
-                  auto da = Vec3(store->GetWorldMatrix(a->entity)[3]) -
-                            camera.cameraPosition;
-                  auto db = Vec3(store->GetWorldMatrix(b->entity)[3]) -
-                            camera.cameraPosition;
+                  const auto da = Vec3(store->GetWorldMatrix(a->entity)[3]) -
+                                  camera.cameraPosition;
+                  const auto db = Vec3(store->GetWorldMatrix(b->entity)[3]) -
+                                  camera.cameraPosition;
                   return glm::dot(da, da) > glm::dot(db, db);
                 }
                 return a->pipeline.index < b->pipeline.index;
               });
           std::vector<SceneObjectData> objects(data.draws.size());
-          for(const auto& draw : data.draws) {
-            auto& object=objects[draw.index];
-            object.model=store->GetWorldMatrix(draw.entity);
-            object.previousModel=object.model;
-            object.material=bindings->MaterialOffsets(draw.index);
+          for (const auto& draw : data.draws)
+          {
+            auto& object = objects[draw.index];
+            object.model = store->GetWorldMatrix(draw.entity);
+            object.previousModel = object.model;
+            object.material = bindings->MaterialOffsets(draw.index);
           }
-          bindings->Update({camera.ViewProjection(),camera.ViewProjection(),Vec4(camera.cameraPosition,1)},objects);
+          std::vector<SceneViewData> views;
+          for (std::uint32_t i = 0; i < count; ++i)
+          {
+            const auto& eye = family->views[first + i];
+            views.push_back({eye.ViewProjection(), eye.ViewProjection(),
+                             Vec4(eye.cameraPosition, 1)});
+          }
+          bindings->Update(views, objects);
           auto& commands = *execute.commandList;
-          // Preserve attachments written by the clear pass or an earlier
-          // provider.
-          commands.PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{.srcStageMask = {PipelineStage::ColorAttachmentOutput,
-                                PipelineStage::EarlyFragmentTests,
-                                PipelineStage::LateFragmentTests},
-               .srcAccessMask = {PipelineAccess::ColorAttachmentWrite,
-                                 PipelineAccess::DepthStencilAttachmentWrite},
-               .dstStageMask = {PipelineStage::ColorAttachmentOutput,
-                                PipelineStage::EarlyFragmentTests,
-                                PipelineStage::LateFragmentTests},
-               .dstAccessMask = {PipelineAccess::ColorAttachmentRead,
-                                 PipelineAccess::ColorAttachmentWrite,
-                                 PipelineAccess::DepthStencilAttachmentRead,
-                                 PipelineAccess::DepthStencilAttachmentWrite}}}});
+          commands.PipelineBarrier(
+              {.memoryBarriers = std::array{MemoryBarrierDesc{
+                   .srcStageMask = {PipelineStage::ColorAttachmentOutput,
+                                    PipelineStage::EarlyFragmentTests,
+                                    PipelineStage::LateFragmentTests},
+                   .srcAccessMask =
+                       {PipelineAccess::ColorAttachmentWrite,
+                        PipelineAccess::DepthStencilAttachmentWrite},
+                   .dstStageMask = {PipelineStage::ColorAttachmentOutput,
+                                    PipelineStage::EarlyFragmentTests,
+                                    PipelineStage::LateFragmentTests},
+                   .dstAccessMask = {
+                       PipelineAccess::ColorAttachmentRead,
+                       PipelineAccess::ColorAttachmentWrite,
+                       PipelineAccess::DepthStencilAttachmentRead,
+                       PipelineAccess::DepthStencilAttachmentWrite}}}});
+          const auto& colorImage = resources.get<RenderGraphImage>(data.color);
+          const auto& depthImage = resources.get<RenderGraphImage>(data.depth);
           commands.BeginRendering(
               {.colorAttachment =
-                   resources.get<RenderGraphImage>(data.color).viewHandle,
+                   mask ? colorImage.viewHandle
+                        : layers->Get(colorImage, color.arrayLayer),
                .depthAttachment =
-                   resources.get<RenderGraphImage>(data.depth).viewHandle,
+                   mask ? depthImage.viewHandle
+                        : layers->Get(depthImage, depth.arrayLayer),
                .width = camera.resolution.x,
-               .height = camera.resolution.y});
+               .height = camera.resolution.y,
+               .viewMask = mask});
           GraphicsPipelineHandle current{};
-          bool globalsBound=false;
+          bool globalsBound = false;
           for (const auto* draw : sorted)
           {
-            const bool changed=current!=draw->pipeline;
-            if(changed) { commands.BindPipeline(draw->pipeline); current=draw->pipeline; }
-            if(!globalsBound) {
-              commands.BindDescriptorSet(0,bindings->FrameSet());
-              if(bindings->ShaderOptions().bindless) commands.BindDescriptorSet(1,bindings->AssetSet());
+            const bool changed = current != draw->pipeline;
+            if (changed)
+            {
+              commands.BindPipeline(draw->pipeline);
+              current = draw->pipeline;
             }
-            if(!globalsBound || (changed && !bindings->ShaderOptions().bindless)) {
-              if(lightSet->set) commands.BindDescriptorSet(2,lightSet->set);
-              if(services->IndirectSet()) commands.BindDescriptorSet(3,services->IndirectSet());
+            if (!globalsBound)
+            {
+              commands.BindDescriptorSet(0, bindings->FrameSet());
+              if (bindings->ShaderOptions().bindless)
+                commands.BindDescriptorSet(1, bindings->AssetSet());
             }
-            globalsBound=true;
-            if(!bindings->ShaderOptions().bindless) commands.BindDescriptorSet(1,draw->material->parametersSet);
+            if (!globalsBound ||
+                (changed && !bindings->ShaderOptions().bindless))
+            {
+              if (lights->set)
+                commands.BindDescriptorSet(2, lights->set);
+              if (services->IndirectSet())
+                commands.BindDescriptorSet(3, services->IndirectSet());
+            }
+            globalsBound = true;
+            if (!bindings->ShaderOptions().bindless)
+              commands.BindDescriptorSet(1, draw->material->parametersSet);
             commands.SetDrawIndex(draw->index);
-            commands.BindVertexBuffer(draw->mesh->vertices,sizeof(Mesh3DVertex));
+            commands.BindVertexBuffer(draw->mesh->vertices,
+                                      sizeof(Mesh3DVertex));
             commands.BindIndexBuffer(draw->mesh->indices);
             commands.DrawIndexed(draw->mesh->indexCount);
           }
           commands.EndRendering();
         });
-    ctx.output.color[view].image = pass.color;
-    ctx.output.auxiliary[ForwardSemantics::Depth][view].image = pass.depth;
+    // All logical layers must refer to the latest version of their shared
+    // image.
+    for (auto& output : ctx.output.color)
+      if (output.image == color.image)
+        output.image = pass.color;
+    for (auto& output : ctx.output.auxiliary[ForwardSemantics::Depth])
+      if (output.image == depth.image)
+        output.image = pass.depth;
+  };
+  if (ctx.viewMask)
+  {
+    emit(ctx.viewMask, 0, 2, 0);
+    for (std::size_t view = 0; view < ctx.frame.family->views.size(); ++view)
+      emit(0, view, 1, 1);
   }
+  else
+    for (std::size_t view = 0; view < ctx.frame.family->views.size(); ++view)
+      emit(0, view, 1, 2);
 }
 } // namespace Lighthouse

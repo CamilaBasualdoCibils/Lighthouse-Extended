@@ -18,7 +18,7 @@ CompiledMaterialShaders Material::Compile(MaterialRenderPath path, std::string_v
     return shaders;
   }
   const bool forward=path==MaterialRenderPath::Forward;
-  const std::string sceneDeclarations=R"glsl(
+  std::string sceneDeclarations=R"glsl(
 layout(push_constant) uniform EESG_DrawIndex { uint index; } EESG_draw;
 layout(set=0,binding=0,std140) uniform EESG_View { mat4 viewProjection; mat4 previousViewProjection; vec4 cameraPosition; } EESG_view;
 struct EESG_Object { mat4 model; mat4 previousModel; uvec4 material; };
@@ -28,6 +28,14 @@ struct EESG_FrameData { mat4 viewProjection; mat4 model; mat4 previousViewProjec
 EESG_FrameData EESG_Frame() { return EESG_FrameData(EESG_view.viewProjection,EESG_object.model,EESG_view.previousViewProjection,EESG_object.previousModel,EESG_view.cameraPosition); }
 #define frame EESG_Frame()
 )glsl";
+  if (scene.viewCount > 1) {
+    if (!scene.enabled || path != MaterialRenderPath::Forward || scene.viewCount != 2)
+      throw std::invalid_argument("Multiview materials currently require stereo forward scene bindings");
+    const std::string old="layout(set=0,binding=0,std140) uniform EESG_View { mat4 viewProjection; mat4 previousViewProjection; vec4 cameraPosition; } EESG_view;";
+    const std::string replacement="struct EESG_ViewData { mat4 viewProjection; mat4 previousViewProjection; vec4 cameraPosition; };\nlayout(set=0,binding=0,std140) uniform EESG_Views { EESG_ViewData values[2]; } EESG_views;\n#define EESG_view EESG_views.values[gl_ViewIndex]\n";
+    sceneDeclarations.replace(sceneDeclarations.find(old),old.size(),replacement);
+    sceneDeclarations="#extension GL_EXT_multiview : require\n"+sceneDeclarations;
+  }
   const auto removeFrame=[](std::string& text) {
     const auto frame=text.find("uniform FrameData");
     if(frame!=std::string::npos) {

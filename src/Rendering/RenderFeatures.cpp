@@ -4,6 +4,7 @@
 #include <Lighthouse/Extended/Rendering/DeferredRendering.hpp>
 #include "SceneColorResolver.hpp"
 #include <set>
+#include <algorithm>
 #include <Lighthouse/Extended/Rendering/ForwardRendering.hpp>
 #include <Lighthouse/Extended/Rendering/EnvironmentProviders.hpp>
 
@@ -116,6 +117,12 @@ void ForwardRenderFeature::Update(RenderUpdateContext& ctx)
 RenderFeatureResult ForwardRenderFeature::BuildGraph(RenderFeatureContext& frame)
 {
   ForwardRenderContext ctx{frame, ForwardRenderResult{RenderFeatureResult{frame.destinations}}};
+  const auto& views = frame.family->views;
+  if (m_multiview && frame.family->grouping == RenderViewGrouping::Stereo &&
+      views.size() == 2 && views[0].resolution == views[1].resolution &&
+      frame.technique.device.GetCapabilities().multiView &&
+      std::all_of(m_geometry.begin(), m_geometry.end(), [](const auto& p) { return p->SupportsMultiview(); }))
+    ctx.viewMask = 3;
   BuildAll(m_preparation, ctx);
   BuildOne(m_shadows, ctx);
   BuildOne(m_lighting, ctx);

@@ -22,6 +22,7 @@ struct RenderViewFamily
 {
   std::vector<RenderViewData> views;
   RenderViewGrouping grouping{RenderViewGrouping::Independent};
+  bool active{true}; // False when a presentation source has no valid frame.
   void Validate() const;
 };
 } // namespace Lighthouse

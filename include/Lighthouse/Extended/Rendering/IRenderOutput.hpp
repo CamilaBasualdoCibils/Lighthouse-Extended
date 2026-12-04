@@ -12,7 +12,7 @@ struct RenderViewport
   std::uint32_t x{}, y{}, width{}, height{};
 };
 enum class RenderColorEncoding { SceneLinear, SRGB, DisplayLinear, BT2020PQ };
-enum class RenderTargetKind { Image, ImportedImage, Window };
+enum class RenderTargetKind { Image, ImportedImage, AcquiredOutput, Window = AcquiredOutput };
 struct RenderOutputTarget
 {
   RenderViewID view{};

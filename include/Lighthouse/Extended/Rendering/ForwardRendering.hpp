@@ -59,7 +59,7 @@ public:
                         DescriptorSetLayoutHandle indirectLayout = {},
                         DescriptorSetHandle indirectSet = {});
   ~ForwardRenderServices();
-  GraphicsPipelineHandle GetPipeline(const VertexLayout&, std::shared_ptr<SceneMaterialGPU>, const SceneBindings&);
+  GraphicsPipelineHandle GetPipeline(const VertexLayout&, std::shared_ptr<SceneMaterialGPU>, const SceneBindings&, std::uint32_t viewMask = 0);
   std::shared_ptr<const MaterialInstance> GetMaterial(std::shared_ptr<SceneMaterialGPU>);
   DescriptorSetHandle CreateLightingSet(BufferHandle lights);
   DescriptorSetHandle IndirectSet() const;

@@ -75,6 +75,7 @@ public:
   { if (!m_scene) throw std::invalid_argument("Null scene render data"); }
   void Update(RenderUpdateContext& ctx) override { m_scene->Update(ctx); }
   std::uint64_t GetConfigurationRevision() const noexcept override { return m_scene->GetRevision(); }
+  bool SupportsMultiview() const noexcept override { return true; }
   void BuildGraph(ForwardRenderContext&) override; // Also usable by ForwardPlusRenderFeature.
 private:
   std::shared_ptr<SceneRenderStore> m_scene;

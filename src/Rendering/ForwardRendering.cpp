@@ -47,7 +47,8 @@ struct ForwardRenderServices::Impl
   {
     pipelines.clear();
     instances.clear();
-    if(lightsLayout)device.DestroyDescriptorSetLayout(lightsLayout);
+    if (lightsLayout)
+      device.DestroyDescriptorSetLayout(lightsLayout);
   }
   void Initialize()
   {
@@ -64,16 +65,15 @@ struct ForwardRenderServices::Impl
     if (const auto found = instances.find(source); found != instances.end())
       return found->second;
     const auto definition = materials.Load(source->definition);
-    auto instance = definition->Instantiate(source->options, !device.GetCapabilities().bindlessResources);
+    auto instance = definition->Instantiate(
+        source->options, !device.GetCapabilities().bindlessResources);
     instances.emplace(std::move(source), instance);
     return instance;
   }
 };
-ForwardRenderServices::ForwardRenderServices(IRenderDevice& device,
-                                             std::string lighting,
-                                             std::string indirect,
-                                             DescriptorSetLayoutHandle indirectLayout,
-                                             DescriptorSetHandle indirectSet)
+ForwardRenderServices::ForwardRenderServices(
+    IRenderDevice& device, std::string lighting, std::string indirect,
+    DescriptorSetLayoutHandle indirectLayout, DescriptorSetHandle indirectSet)
     : m_impl(std::make_unique<Impl>(device, std::move(lighting)))
 {
   m_impl->indirect = std::move(indirect);
@@ -81,15 +81,17 @@ ForwardRenderServices::ForwardRenderServices(IRenderDevice& device,
   m_impl->indirectSet = indirectSet;
 }
 ForwardRenderServices::~ForwardRenderServices() = default;
-GraphicsPipelineHandle
-ForwardRenderServices::GetPipeline(const VertexLayout& layout,
-                                   std::shared_ptr<SceneMaterialGPU> source, const SceneBindings& bindings)
+GraphicsPipelineHandle ForwardRenderServices::GetPipeline(
+    const VertexLayout& layout, std::shared_ptr<SceneMaterialGPU> source,
+    const SceneBindings& bindings, std::uint32_t viewMask)
 {
   m_impl->Initialize();
   const auto material = m_impl->Instance(source)->material;
   const bool blend = source->data.alphaMode == MaterialAsset::AlphaMode::Blend;
   std::ostringstream key;
-  key << material->path.generic_string() << ':' << blend << ':' << bindings.FrameLayout().index << ':' << bindings.AssetLayout().index;
+  key << material->path.generic_string() << ':' << blend << ':'
+      << bindings.FrameLayout().index << ':' << bindings.AssetLayout().index
+      << ':' << viewMask;
   for (const auto& b : layout.bindings)
     key << ':' << b.binding << ',' << b.stride << ',' << int(b.inputRate);
   for (const auto& a : layout.attributes)
@@ -102,18 +104,28 @@ ForwardRenderServices::GetPipeline(const VertexLayout& layout,
   pipeline->device = &m_impl->device;
   pipeline->material = material;
   const auto compiled =
-      material->Compile(MaterialRenderPath::Forward, m_impl->lighting, m_impl->indirect, {}, bindings.ShaderOptions());
+      material->Compile(MaterialRenderPath::Forward, m_impl->lighting,
+                        m_impl->indirect, {}, bindings.ShaderOptions());
   pipeline->vertex = m_impl->device.CreateShaderModule(*compiled.vertex);
   pipeline->fragment = m_impl->device.CreateShaderModule(*compiled.fragment);
-  std::vector<DescriptorSetLayoutHandle> sets{bindings.FrameLayout(), bindings.ShaderOptions().bindless ? bindings.AssetLayout() : material->parametersLayout, m_impl->lightsLayout};
-  if (m_impl->indirectLayout) sets.push_back(m_impl->indirectLayout);
-  pipeline->layout = m_impl->device.CreatePipelineLayout({.sets = sets,.drawIndex=true});
-  GraphicsPipelineDesc desc{.vertexShader = pipeline->vertex,
-                            .fragmentShader = pipeline->fragment,
-                            .vertexLayout = layout,
-                            .colorFormats = {ImageFormat::RGBA16f},
-                            .depthFormat = ImageFormat::Depth32,
-                            .layout = pipeline->layout,.depthStencil={.depthTest=true,.depthWrite=true}};
+  std::vector<DescriptorSetLayoutHandle> sets{bindings.FrameLayout(),
+                                              bindings.ShaderOptions().bindless
+                                                  ? bindings.AssetLayout()
+                                                  : material->parametersLayout,
+                                              m_impl->lightsLayout};
+  if (m_impl->indirectLayout)
+    sets.push_back(m_impl->indirectLayout);
+  pipeline->layout =
+      m_impl->device.CreatePipelineLayout({.sets = sets, .drawIndex = true});
+  GraphicsPipelineDesc desc{
+      .vertexShader = pipeline->vertex,
+      .fragmentShader = pipeline->fragment,
+      .vertexLayout = layout,
+      .colorFormats = {ImageFormat::RGBA16f},
+      .depthFormat = ImageFormat::Depth32,
+      .layout = pipeline->layout,
+      .depthStencil = {.depthTest = true, .depthWrite = !blend},
+      .viewMask = viewMask};
   if (blend)
     desc.blend = {.enabled = true,
                   .sourceColorFactor = BlendFactor::SourceAlpha,
@@ -124,19 +136,26 @@ ForwardRenderServices::GetPipeline(const VertexLayout& layout,
   m_impl->pipelines.emplace(key.str(), pipeline);
   return pipeline->pipeline;
 }
-std::shared_ptr<const MaterialInstance> ForwardRenderServices::GetMaterial(std::shared_ptr<SceneMaterialGPU> material)
+std::shared_ptr<const MaterialInstance>
+ForwardRenderServices::GetMaterial(std::shared_ptr<SceneMaterialGPU> material)
 {
   return m_impl->Instance(std::move(material));
 }
-DescriptorSetHandle ForwardRenderServices::IndirectSet() const { return m_impl->indirectSet; }
-DescriptorSetHandle ForwardRenderServices::CreateLightingSet(BufferHandle lights)
+DescriptorSetHandle ForwardRenderServices::IndirectSet() const
+{
+  return m_impl->indirectSet;
+}
+DescriptorSetHandle
+ForwardRenderServices::CreateLightingSet(BufferHandle lights)
 {
   m_impl->Initialize();
-  if (!lights) return {};
-  auto& device=m_impl->device;
-  const auto set=device.CreateDescriptorSet({.layout=m_impl->lightsLayout});
-  const std::array writes{DescriptorWrite{.binding=0,.resource=DescriptorBufferInfo{lights}}};
-  device.UpdateDescriptorSet(set,writes);
+  if (!lights)
+    return {};
+  auto& device = m_impl->device;
+  const auto set = device.CreateDescriptorSet({.layout = m_impl->lightsLayout});
+  const std::array writes{
+      DescriptorWrite{.binding = 0, .resource = DescriptorBufferInfo{lights}}};
+  device.UpdateDescriptorSet(set, writes);
   return set;
 }
 void ForwardRenderServices::BeginGeometry(ForwardRenderContext& ctx)
@@ -145,32 +164,37 @@ void ForwardRenderServices::BeginGeometry(ForwardRenderContext& ctx)
       ctx.output.color.front().encoding == RenderColorEncoding::SceneLinear)
     return;
   RenderOutputTargets colors, depths;
-  for (const auto& view : ctx.frame.family->views)
+  const auto& views = ctx.frame.family->views;
+  for (std::size_t first = 0; first < views.size();)
   {
+    const auto count = ctx.viewMask ? std::uint32_t(views.size()) : 1u;
+    const auto size = views[first].resolution;
     struct Data
     {
       RenderGraphResource color, depth;
     };
-    const auto size = view.resolution;
     const auto& pass = ctx.frame.technique.graph.AddPass<Data>(
         "Forward view attachments",
-        [size](RenderGraph::Builder& builder, Data& data)
+        [size, count](RenderGraph::Builder& builder, Data& data)
         {
           data.color = builder.Write(builder.Create<RenderGraphImage>(
               "Forward HDR color",
               {.width = size.x,
                .height = size.y,
                .format = ImageFormat::RGBA16f,
-               .usage = {ImageUsage::ColorAttachment, ImageUsage::Sampled}}));
+               .usage = {ImageUsage::ColorAttachment, ImageUsage::Sampled},
+               .arrayLayers = count}));
           data.depth = builder.Write(builder.Create<RenderGraphImage>(
               "Forward depth", {.width = size.x,
                                 .height = size.y,
                                 .format = ImageFormat::Depth32,
                                 .usage = {ImageUsage::DepthStencilAttachment,
-                                          ImageUsage::Sampled}}));
+                                          ImageUsage::Sampled},
+                                .arrayLayers = count}));
         },
-        [size](const Data& data, FrameGraphPassResources& resources,
-               RenderGraphExecutePassContext& execute)
+        [size, mask = ctx.viewMask](const Data& data,
+                                    FrameGraphPassResources& resources,
+                                    RenderGraphExecutePassContext& execute)
         {
           auto& commands = *execute.commandList;
           commands.BeginRendering(
@@ -179,33 +203,40 @@ void ForwardRenderServices::BeginGeometry(ForwardRenderContext& ctx)
                .depthAttachment =
                    resources.get<RenderGraphImage>(data.depth).viewHandle,
                .clearColor = true,
-               .clearColorValue = {0.015f, 0.02f, 0.03f},
+               .clearColorValue = {.015f, .02f, .03f},
                .clearDepth = true,
                .width = size.x,
-               .height = size.y});
+               .height = size.y,
+               .viewMask = mask});
           commands.EndRendering();
         });
-    colors.push_back({view.id,
-                      pass.color,
-                      0,
-                      0,
-                      {0, 0, size.x, size.y},
-                      ImageFormat::RGBA16f,
-                      RenderColorEncoding::SceneLinear});
-    depths.push_back({view.id,
-                      pass.depth,
-                      0,
-                      0,
-                      {0, 0, size.x, size.y},
-                      ImageFormat::Depth32,
-                      RenderColorEncoding::SceneLinear});
+    for (std::uint32_t layer = 0; layer < count; ++layer)
+    {
+      const auto id = views[first + layer].id;
+      colors.push_back({id,
+                        pass.color,
+                        layer,
+                        0,
+                        {0, 0, size.x, size.y},
+                        ImageFormat::RGBA16f,
+                        RenderColorEncoding::SceneLinear});
+      depths.push_back({id,
+                        pass.depth,
+                        layer,
+                        0,
+                        {0, 0, size.x, size.y},
+                        ImageFormat::Depth32,
+                        RenderColorEncoding::SceneLinear});
+    }
+    first += count;
   }
   ctx.output.color = std::move(colors);
   ctx.output.auxiliary[ForwardSemantics::Depth] = std::move(depths);
 }
-void ForwardRenderServices::Resolve(RenderFeatureContext& frame, RenderFeatureResult& output)
+void ForwardRenderServices::Resolve(RenderFeatureContext& frame,
+                                    RenderFeatureResult& output)
 {
-  ResolveSceneColor(frame, output);
+  ResolveForwardSceneColor(frame, output);
 }
 
 } // namespace Lighthouse

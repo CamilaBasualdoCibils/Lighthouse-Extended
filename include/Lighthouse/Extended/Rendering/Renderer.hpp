@@ -48,6 +48,7 @@ public:
   RenderFeatureView& CreateView(std::shared_ptr<IRenderOutput> output);
   bool RemoveView(RenderFeatureView& view);
   void Update(float deltaTime);
+  void PrepareFrame() override;
   bool NeedsRebuild() const noexcept;
   void BuildGraph(TechniqueBuildContext&) override;
 private:

@@ -13,5 +13,6 @@ struct MeshRender
 })
   ModelHandle mesh{};
   MaterialHandle material{};
+  bool visible{true};
 };
 } // namespace Lighthouse

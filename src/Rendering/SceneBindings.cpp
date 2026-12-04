@@ -4,10 +4,13 @@ namespace Lighthouse
 {
 SceneBindings::SceneBindings(
     IRenderDevice& device,
-    const std::vector<std::shared_ptr<const MaterialInstance>>& materials)
+    const std::vector<std::shared_ptr<const MaterialInstance>>& materials,
+    std::uint32_t viewCount)
     : m_device(device), m_bindless(device.GetCapabilities().bindlessResources),
-      m_materials(materials)
+      m_viewCount(viewCount), m_materials(materials)
 {
+  if (!viewCount || viewCount > 2)
+    throw std::invalid_argument("Scene bindings support one view or stereo");
   try
   {
     std::vector<std::array<uint32_t, 4>> parameters;
@@ -47,7 +50,7 @@ SceneBindings::SceneBindings(
     if (indices.empty())
       indices.resize(1);
     const auto host = MemoryAccess::CPUWrite | MemoryAccess::GPURead;
-    m_view = device.CreateBuffer({.size = sizeof(SceneViewData),
+    m_view = device.CreateBuffer({.size = sizeof(SceneViewData) * m_viewCount,
                                   .usage = BufferUsage::Uniform,
                                   .memory = {.requiredAccess = host}});
     m_objects = device.CreateBuffer(
@@ -149,6 +152,13 @@ SceneBindings::~SceneBindings()
 void SceneBindings::Update(const SceneViewData& view,
                            std::span<const SceneObjectData> objects)
 {
+  Update(std::span(&view, 1), objects);
+}
+void SceneBindings::Update(std::span<const SceneViewData> views,
+                           std::span<const SceneObjectData> objects)
+{
+  if (views.size() != m_viewCount)
+    throw std::invalid_argument("Scene view table size mismatch");
   if (objects.size() != m_offsets.size())
     throw std::invalid_argument(
         "Scene object table size changed without rebuilding");
@@ -159,7 +169,7 @@ void SceneBindings::Update(const SceneViewData& view,
     m_device.FlushMappedMemoryRange(buffer, 0, bytes.size());
     m_device.UnmapMemory(buffer);
   };
-  write(m_view, std::as_bytes(std::span(&view, 1)));
+  write(m_view, std::as_bytes(views));
   if (!objects.empty())
     write(m_objects, std::as_bytes(objects));
 }
