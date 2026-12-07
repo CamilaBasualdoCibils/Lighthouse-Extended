@@ -1,4 +1,5 @@
 #pragma once
+#include <Lighthouse/Engine/Rendering/Graph/RenderGraph.hpp>
 #include <Lighthouse/Extended/Math/Types.hpp>
 #include <cstdint>
 #include <vector>

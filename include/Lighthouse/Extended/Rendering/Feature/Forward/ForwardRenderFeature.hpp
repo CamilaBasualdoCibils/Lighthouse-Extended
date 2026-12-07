@@ -4,6 +4,7 @@ namespace Lighthouse
 {
 class ForwardRenderFeature: public IRenderFeature
 {
-
+public:
+  using IRenderFeature::IRenderFeature;
 };
 }
