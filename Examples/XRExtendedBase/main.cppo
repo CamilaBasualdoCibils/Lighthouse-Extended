@@ -1,0 +1,217 @@
+#include <Lighthouse/Backends/IO/GLFW/GLFWBackend.hpp>
+#include <Lighthouse/Backends/IO/OpenXR/OpenXRBackend.hpp>
+#include <Lighthouse/Engine/Core/Application.hpp>
+#include <Lighthouse/Engine/Rendering/XRView.hpp>
+#include <Lighthouse/Extended/Resources/Resources.hpp>
+#include <Lighthouse/Extended/World/Entity/Light.hpp>
+#include <Lighthouse/Extended/World/Entity/MeshRender.hpp>
+#include <Lighthouse/Extended/World/Entity/Transform.hpp>
+#ifdef LIGHTHOUSE_XR_EXTENDED_VULKAN
+#include <Lighthouse/Backends/Render/Vulkan/VulkanBackend.hpp>
+#endif // LIGHTHOUSE_XR_EXTENDED_VULKAN
+#ifdef LIGHTHOUSE_XR_EXTENDED_OPENGL
+#include <Lighthouse/Backends/Render/OpenGL/OpenGLBackend.hpp>
+#endif // LIGHTHOUSE_XR_EXTENDED_OPENGL
+#include <csignal>
+#include <filesystem>
+#include <thread>
+
+namespace
+{
+using namespace Lighthouse;
+volatile std::sig_atomic_t closeRequested{};
+unsigned frameLimit{};
+std::filesystem::path assets = LIGHTHOUSE_XR_EXTENDED_ASSET_ROOT;
+
+class XRExtendedBase final : public IApplication
+{
+
+
+  XRView* xr{};
+
+  std::unique_ptr<Scene> scene;
+  Entity leftRig, rightLight;
+  std::vector<entt::entity> helmetMeshes;
+  std::shared_ptr<InputActionSet> tracking;
+  std::shared_ptr<InputAction> leftGrip, rightGrip;
+  unsigned sampledFrames{};
+  bool reportedTracking{};
+
+public:
+  ~XRExtendedBase() override
+  {
+    GetRenderer().GetRenderGraph().Drain();
+    GetRenderer().GetRenderGraph().Clear();
+    if (tracking)
+      GetInputSystem().RemoveActionSet(tracking);
+  }
+  void OnStart() override
+  {
+    auto& composer = GetRenderer();
+    auto& device = *composer.GetRenderDevice();
+    std::shared_ptr<IInputDevice> left, right;
+    for (const auto& info : GetIOSystem().EnumerateInputDevices())
+    {
+      if (!HasCapability(info.capabilities,
+                         IODeviceCapability::SpatialTracking))
+        continue;
+      auto opened = GetIOSystem().OpenDevice(info.id);
+      if (info.role == "left_hand")
+        left = std::dynamic_pointer_cast<IInputDevice>(opened);
+      if (info.role == "right_hand")
+        right = std::dynamic_pointer_cast<IInputDevice>(opened);
+      if (!xr)
+        if (auto display = std::dynamic_pointer_cast<IXRDisplayDevice>(opened))
+        {
+          auto handle =
+              composer.CreateView<XRView>(display->CreateSession(device));
+          xr = composer.GetView<XRView>(handle);
+        }
+    }
+    if (!xr || xr->Targets().size() != 2)
+      throw std::runtime_error("XRExtendedBase requires a stereo XR display");
+    tracking = GetInputSystem().CreateActionSet("XR scene tracking");
+    leftGrip = tracking->AddAction("Left grip", InputActionType::Pose);
+    rightGrip = tracking->AddAction("Right grip", InputActionType::Pose);
+    if (left)
+      leftGrip->Bind(left, InputControl::Pose(XRControl::GripPose));
+    if (right)
+      rightGrip->Bind(right, InputControl::Pose(XRControl::GripPose));
+    tracking->SetEnabled(true);
+    composer.CreateWindowView(
+        {.title = "XRExtendedBase", .width = 1100, .height = 800},
+        {.vsync = false});
+    scene = std::make_unique<Scene>(
+        Resource::LoadScene(assets / "DamagedHelmet.gltf").GetDefaultScene());
+    std::vector<entt::entity> roots;
+    for (auto entity : scene->Registry().view<Transform>())
+      if (!scene->Registry().get<Transform>(entity).HasParent())
+        roots.push_back(entity);
+    for (auto entity : scene->Registry().view<MeshRender>())
+    {
+      helmetMeshes.push_back(entity);
+      scene->Registry().get<MeshRender>(entity).visible = false;
+    }
+    leftRig = scene->CreateEntity("Left controller helmet");
+    leftRig.Add<Transform>().SetScale(Vec3(.15f));
+    for (auto root : roots)
+      scene->Registry().get<Transform>(root).SetParent(leftRig.ID());
+    auto addLight =
+        [&](const char* name, Vec3 rotation, Vec3 color, float intensity)
+    {
+      auto entity = scene->CreateEntity(name);
+      entity.Add<Transform>().SetRotEuler(glm::radians(rotation));
+      auto& light = entity.Add<Light>();
+      light.color = color;
+      light.intensity = intensity;
+    };
+    addLight("Key light", {-25, -30, 0}, {1, .92f, .82f}, 12);
+    addLight("Fill light", {10, 45, 0}, {.65f, .8f, 1}, 1.5f);
+    addLight("Rim light", {-15, 150, 0}, {1, .85f, .65f}, 9);
+    rightLight = scene->CreateEntity("Right controller light");
+    rightLight.Add<Transform>();
+    auto& light = rightLight.Add<Light>();
+    light.type = LightType::Point;
+    light.color = {1, .95f, .85f};
+    light.intensity = 1.5f;
+    light.range = 3;
+    light.enabled = false;
+    // Sample input after XRView begins the frame, while its poses are current.
+    trackingTechnique = composer.AddTechnique<TrackingTechnique>(*this);
+    composer.Compile();
+  }
+
+private:
+  bool Current(const InputPose& pose) const
+  {
+    return pose.positionValid && pose.orientationValid &&
+           pose.timestamp == xr->PredictedDisplayTime() &&
+           pose.space == xr->ReferenceSpace();
+  }
+  void SampleFrame()
+  {
+    GetInputSystem().Update();
+    const bool stereoFrame = xr->GetProjectionViews().size() == 2;
+    if (stereoFrame)
+      ++sampledFrames;
+    const auto& left = leftGrip->GetPose();
+    const bool valid = stereoFrame && Current(left);
+    for (auto entity : helmetMeshes)
+      scene->Registry().get<MeshRender>(entity).visible = valid;
+    if (valid)
+    {
+      auto& transform = leftRig.Get<Transform>();
+      transform.SetPos(left.position + left.orientation * Vec3(0, .12f, -.08f));
+      transform.SetRot(left.orientation);
+    }
+    const auto& right = rightGrip->GetPose();
+    auto& light = rightLight.Get<Light>();
+    light.enabled = stereoFrame && Current(right);
+    if (light.enabled)
+    {
+      rightLight.Get<Transform>().SetPos(right.position);
+      rightLight.Get<Transform>().SetRot(right.orientation);
+    }
+    if (valid && light.enabled && !reportedTracking)
+    {
+      spdlog::info("Left helmet and right point light tracked at {}",
+                   xr->PredictedDisplayTime());
+      reportedTracking = true;
+    }
+  }
+
+public:
+  void OnUpdate(float) override
+  {
+    GetRenderer().Render();
+    if (!xr->IsRunning())
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  bool ShouldClose() const override
+  {
+    return closeRequested || (frameLimit && sampledFrames >= frameLimit) ||
+           IApplication::ShouldClose() ||
+           (xr && (xr->State() == XRSessionState::Lost ||
+                   xr->State() == XRSessionState::Exiting));
+  }
+};
+} // namespace
+int main(int argc, char** argv)
+{
+  Config config;
+  config.name = "XRExtendedBase";
+  std::string api = "vulkan";
+  for (int i = 1; i < argc; ++i)
+  {
+    const std::string arg = argv[i];
+    if (arg == "--frames" && i + 1 < argc)
+      frameLimit = std::stoul(argv[++i]);
+    else if (arg == "--assets" && i + 1 < argc)
+      assets = argv[++i];
+    else if (arg == "vulkan" || arg == "opengl")
+      api = arg;
+    else
+    {
+      std::cerr << "Usage: XRExtendedBase [vulkan|opengl] "
+                   "[--frames N] [--assets DIR]\n";
+      return 2;
+    }
+  }
+  config.AddIOBackend<GLFWBackend>();
+  config.AddIOBackend<OpenXRBackend>();
+#ifdef  LIGHTHOUSE_XR_EXTENDED_VULKAN
+  if (api == "vulkan")
+    config.AddRenderBackend<VulkanBackend>();
+#endif
+#ifdef LIGHTHOUSE_XR_EXTENDED_OPENGL
+  if (api == "opengl")
+    config.AddRenderBackend<OpenGLBackend>();
+#endif
+  if (config.graphics.backends.empty())
+  {
+    std::cerr << "Requested graphics backend was not built\n";
+    return 2;
+  }
+  std::signal(SIGINT, [](int) { closeRequested = 1; });
+  return Run<XRExtendedBase>(config);
+}

@@ -1,41 +1,22 @@
 #pragma once
 
+#include "Lighthouse/Engine/Rendering/Graph/RenderGraph.hpp"
 #include "Lighthouse/Engine/Rendering/RenderTechnique.hpp"
 #include "Lighthouse/Extended/Rendering/Feature/IRenderFeature.hpp"
-#include "Lighthouse/Extended/Rendering/Feature/RenderViewFamily.hpp"
+#include "Lighthouse/Extended/Rendering/RenderViewFamily.hpp"
+#include "RenderViewFamily.hpp"
 namespace Lighthouse
 {
 
-struct RenderViewport
-{
-  std::uint32_t x{}, y{}, width{}, height{};
-};
-enum class RenderColorEncoding
-{
-  SceneLinear,
-  SRGB,
-  DisplayLinear,
-  BT2020PQ
-};
-struct RenderOutputTarget
-{
-  RenderViewID view{};
-  RenderGraphResource image{kInvalidGraphResource};
-  std::uint32_t arrayLayer{}, mipLevel{};
-  RenderViewport viewport;
-  ImageFormat format{ImageFormat::RGBA8};
-  RenderColorEncoding encoding{RenderColorEncoding::SRGB};
-};
 
-struct RenderFeatureResult
+struct RenderFeatureViewBuildContext
 {
-  std::vector<RenderOutputTarget> colors;
-  std::unordered_map<std::string, RenderOutputTarget> outputs;
+  RenderGraph& graph;
 };
 class RenderFeatureView
 {
 public:
-  using ViewSource = std::function<RenderViewFamily()>;
+  using ViewSource = std::move_only_function<RenderViewFamily()>;
   explicit RenderFeatureView();
   template <class T, class... Args>
     requires std::derived_from<T, IRenderFeature>
@@ -47,8 +28,8 @@ public:
     Invalidate();
     return result;
   }
-  void SetViewFamily(RenderViewFamily family);
-  void SetViewFamily(ViewSource source);
+  void SetViewFamily(RenderViewFamily family) { m_viewVariant = std::move(family); }
+  void SetViewFamily(ViewSource source) { m_viewVariant = std::move(source); }
   void Invalidate() noexcept
   {
     ++m_revision;
@@ -56,12 +37,16 @@ public:
   }
   bool NeedsRebuild() const noexcept;
 
+  virtual RenderFeatureResult
+  BuildGraph(RenderFeatureViewBuildContext& context) = 0;
+
 private:
   friend class Renderer;
   std::shared_ptr<IRenderFeature> m_feature;
   std::uint64_t m_revision{1}, m_compiledRevision{},
       m_compiledFeatureRevision{};
   RenderFeatureResult m_result;
+  std::variant<std::monostate, RenderViewFamily, ViewSource> m_viewVariant;
 };
 
 class Renderer final : public IRenderTechnique

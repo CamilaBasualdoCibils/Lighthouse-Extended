@@ -1,3 +1,4 @@
+#include <Lighthouse/Extended/Core/ApplicationExtended.hpp>
 #include "Lighthouse/Extended/Resources/Resource.hpp"
 #include <Lighthouse/Engine/Engine.hpp>
 #include <spdlog/spdlog.h>
@@ -16,12 +17,12 @@ namespace
 {
 std::filesystem::path gltfPath;
 
-class GLTFLoadExample final : public Lighthouse::IApplication
+class GLTFLoadExample final : public Lighthouse::IApplicationExtended
 {
 public:
-    void OnStart() override
+    void OnStartExtended() override
     {
-        GetRenderer().CreateWindowView({
+        GetComposer().CreateWindowView({
             .title = "Lighthouse Extended - glTF Load",
             .width = 1280,
             .height = 720,

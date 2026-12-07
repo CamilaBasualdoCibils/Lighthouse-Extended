@@ -1,6 +1,9 @@
 #pragma once
 
+#include "Lighthouse/Engine/Rendering/Graph/RenderGraph.hpp"
+#include "Lighthouse/Extended/Rendering/RenderViewFamily.hpp"
 #include <cstdint>
+#include <unordered_map>
 namespace Lighthouse
 {
 struct RenderUpdateContext
@@ -9,26 +12,13 @@ struct RenderUpdateContext
   float deltaTime{};
   std::uint64_t frameId{};
 };
+struct RenderFeatureBuildContext
+{
+  RenderGraph& graph;
+};
 struct RenderFeatureResult
 {
-  std::unordered_map<std::string, RenderOutputTarget> color;
-  RenderOutputTargets color;
-};
-struct RenderViewport
-{
-  std::uint32_t x{}, y{}, width{}, height{};
-};
-enum class RenderColorEncoding { SceneLinear, SRGB, DisplayLinear, BT2020PQ };
-enum class RenderTargetKind { Image, ImportedImage, AcquiredOutput, Window = AcquiredOutput };
-struct RenderOutputTarget
-{
-  RenderViewID view{};
-  RenderGraphResource image{kInvalidGraphResource};
-  std::uint32_t arrayLayer{}, mipLevel{};
-  RenderViewport viewport;
-  ImageFormat format{ImageFormat::RGBA8};
-  RenderColorEncoding encoding{RenderColorEncoding::SRGB};
-  RenderTargetKind kind{RenderTargetKind::Image};
+  std::unordered_map<std::uint32_t, std::vector<RenderOutputTarget>> outputs;
 };
 class IRenderFeature
 {
@@ -39,6 +29,6 @@ public:
   {
     return 0;
   }
-  virtual RenderFeatureResult BuildGraph(RenderFeatureContext&) = 0;
+  virtual RenderFeatureResult BuildGraph(RenderFeatureBuildContext&) = 0;
 };
 } // namespace Lighthouse

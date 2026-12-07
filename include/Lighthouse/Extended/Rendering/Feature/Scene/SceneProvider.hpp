@@ -1,5 +1,6 @@
 #pragma once
 
+#include "IMeshView.hpp"
 #include "Lighthouse/Engine/Rendering/Graph/RenderGraph.hpp"
 namespace Lighthouse
 {
@@ -8,10 +9,6 @@ struct SceneProviderContext
   RenderGraph& graph;
 };
 
-class IMeshView
-{
-
-};
 class ILightView
 {
 
@@ -28,6 +25,6 @@ public:
   }
 
 private:
-  std::vector<std::unique_ptr<ISceneProvider>> m_providers;
+  std::shared_ptr<IMeshView> m_meshView;
 };
 } // namespace Lighthouse

@@ -1,3 +1,4 @@
+#include <Lighthouse/Extended/Core/ApplicationExtended.hpp>
 #include "Lighthouse/Engine/Rendering/ImGuiView.hpp"
 #include "Lighthouse/Extended/Editor/RendererTool.hpp"
 #include "Lighthouse/Extended/Editor/EntitySystemTool.hpp"
@@ -136,7 +137,7 @@ private:
   Bloom& m_deferred;
 };
 
-class RenderFeaturesExample final : public IApplication
+class RenderFeaturesExample final : public IApplicationExtended
 {
 public:
   ~RenderFeaturesExample() override
@@ -147,9 +148,9 @@ public:
       GetInputSystem().RemoveActionSet(m_windowControls);
   }
 
-  void OnStart() override
+  void OnStartExtended() override
   {
-    auto& composer = GetRenderer();
+    auto& composer = GetComposer();
     m_window = composer.CreateWindowView(
         {.title = "Lighthouse Extended - Render Features",
          .width = 1920,
@@ -158,8 +159,6 @@ public:
                               Lighthouse::SwapchainFormat::ScRGB,
                               Lighthouse::SwapchainFormat::SRGB}});
 
-    const auto technique = composer.AddTechnique<Renderer>(&composer);
-    m_renderer = composer.GetTechnique<Renderer>(technique);
     const auto resource = Resource::LoadScene("DamagedHelmet.gltf");
     m_scene = std::make_unique<Scene>(resource.GetDefaultScene());
     m_store = std::make_shared<SceneRenderStore>(*m_scene);
@@ -188,7 +187,7 @@ public:
     std::array<Bloom*,2> bloomSettings{};
     for (std::size_t i = 0; i < m_views.size(); ++i)
     {
-      auto& view = m_renderer->CreateView(
+      auto& view = GetRenderer().CreateView(
           std::make_shared<WindowRenderOutput>(m_window));
       m_views[i] = &view;
 
@@ -223,14 +222,14 @@ public:
     GetToolBox().AddTool<RenderFeatureSettingsTool>(*bloomSettings[0],*bloomSettings[1]);
     UpdateLayout();
     SetupInput();
-    m_renderer->Update(0.0f);
+    GetRenderer().Update(0.0f);
     composer.Compile();
     std::cout << composer.GetRenderGraph().Dot() << std::endl;
   }
 
   void OnUpdate(float deltaTime) override
   {
-    const auto size = GetRenderer()
+    const auto size = GetComposer()
                           .GetView<WindowView>(m_window)
                           ->GetWindow()
                           ->GetFramebufferSize();
@@ -239,10 +238,10 @@ public:
     if (size.width != m_size.x || size.height != m_size.y)
       UpdateLayout();
     UpdateCamera(deltaTime);
-    m_renderer->Update(deltaTime);
-    if (m_renderer->NeedsRebuild())
-      GetRenderer().Compile();
-    GetRenderer().Render();
+    GetRenderer().Update(deltaTime);
+    if (GetRenderer().NeedsRebuild())
+      GetComposer().Compile();
+    GetComposer().Render();
   }
 
 private:
@@ -257,7 +256,7 @@ private:
     auto& input = GetInputSystem();
     auto& backend = GetIOSystem().GetBackend<GLFWBackend>();
     const auto window =
-        GetRenderer().GetView<WindowView>(m_window)->GetWindow()->Handle();
+        GetComposer().GetView<WindowView>(m_window)->GetWindow()->Handle();
     const auto keyboards = backend.EnumerateKeyboards();
     const auto mice = backend.EnumerateMice();
     if (keyboards.empty() || mice.empty())
@@ -315,7 +314,7 @@ private:
   void UpdateCamera(float deltaTime)
   {
     const auto* window =
-        GetRenderer().GetView<WindowView>(m_window)->GetWindow();
+        GetComposer().GetView<WindowView>(m_window)->GetWindow();
     const bool active = m_cursorCaptured && window->IsFocused();
     m_cameraControls->SetEnabled(active);
     if (!active)
@@ -346,7 +345,7 @@ private:
 
   void UpdateLayout()
   {
-    const auto size = GetRenderer()
+    const auto size = GetComposer()
                           .GetView<WindowView>(m_window)
                           ->GetWindow()
                           ->GetFramebufferSize();
@@ -387,7 +386,6 @@ private:
   }
 
   RenderViewHandle m_window;
-  Renderer* m_renderer{};
   std::array<RenderFeatureView*, 4> m_views{};
   UVec2 m_size{};
   std::unique_ptr<Scene> m_scene;
