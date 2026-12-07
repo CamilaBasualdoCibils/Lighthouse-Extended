@@ -15,32 +15,32 @@ void RenderViewFamily::Validate() const
   }
 }
 
-void RenderFeatureView::SetViewFamily(RenderViewFamily family)
+void GraphOutputView::SetViewFamily(RenderViewFamily family)
 {
   m_source = std::move(family);
   Invalidate();
 }
 
-void RenderFeatureView::SetViewFamily(ViewSource source)
+void GraphOutputView::SetViewFamily(ViewSource source)
 {
   m_source = std::move(source);
   Invalidate();
 }
 
-void RenderFeatureView::Invalidate() noexcept
+void GraphOutputView::Invalidate() noexcept
 {
   m_dirty = true;
   m_result = {};
   m_frame.reset();
 }
 
-bool RenderFeatureView::NeedsRebuild() const noexcept
+bool GraphOutputView::NeedsRebuild() const noexcept
 {
   return m_dirty ||
          (m_feature && m_compiledFeatureRevision != m_feature->GetConfigurationRevision());
 }
 
-void RenderFeatureView::BuildGraph(TechniqueBuildContext& context)
+void GraphOutputView::BuildGraph(TechniqueBuildContext& context)
 {
   auto* source = std::get_if<ViewSource>(&m_source);
   auto family = source ? (*source)() : std::get<RenderViewFamily>(m_source);
@@ -55,7 +55,7 @@ void RenderFeatureView::BuildGraph(TechniqueBuildContext& context)
   m_dirty = false;
 }
 
-void RenderFeatureView::PrepareFrame()
+void GraphOutputView::PrepareFrame()
 {
   auto* source = std::get_if<ViewSource>(&m_source);
   if (!m_frame || !source)
@@ -82,7 +82,7 @@ void Renderer::PrepareFrame()
     view->PrepareFrame();
 }
 
-RenderFeatureView& Renderer::CreateView()
+GraphOutputView& Renderer::CreateGraphOutputView()
 {
   return *m_views.emplace_back(std::make_unique<RenderFeatureView>());
 }

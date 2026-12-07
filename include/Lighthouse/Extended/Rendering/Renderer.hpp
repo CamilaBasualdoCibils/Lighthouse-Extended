@@ -7,7 +7,7 @@
 
 namespace Lighthouse
 {
-class RenderFeatureView
+class GraphOutputView
 {
 public:
   using ViewSource = std::move_only_function<RenderViewFamily()>;
@@ -42,12 +42,15 @@ private:
   bool m_dirty{true};
 };
 
+using RenderFeatureView = GraphOutputView;
+
 class Renderer final : public IRenderTechnique
 {
 public:
   void BuildGraph(TechniqueBuildContext& context) override;
   void PrepareFrame() override;
-  RenderFeatureView& CreateView();
+  GraphOutputView& CreateGraphOutputView();
+  RenderFeatureView& CreateView() { return CreateGraphOutputView(); }
   bool RemoveView(RenderFeatureView& view);
 
 private:

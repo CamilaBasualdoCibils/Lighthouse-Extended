@@ -33,6 +33,7 @@ struct MeshPage
   MeshPageID id{};
   RenderGraphResource vertices{kInvalidGraphResource};
   RenderGraphResource indices{kInvalidGraphResource};
+  RenderGraphResource wireIndices{kInvalidGraphResource};
   RenderGraphResource meshes{kInvalidGraphResource};
   RenderGraphResource instances{kInvalidGraphResource};
   RenderGraphResource transforms{kInvalidGraphResource};
@@ -56,10 +57,12 @@ public:
 class SceneMeshView final : public IMeshView
 {
 public:
+  explicit SceneMeshView(bool wireframe = false) : m_wireframe(wireframe) {}
   void SetScene(IRenderDevice& device, const Scene& scene) override;
   std::span<const MeshPage> BuildGraph(RenderGraph& graph) override;
 
 private:
   MeshPage m_page;
+  bool m_wireframe;
 };
 } // namespace Lighthouse

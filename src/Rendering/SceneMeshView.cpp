@@ -164,7 +164,7 @@ struct MeshPageStorage
     ImportedRenderGraphBuffer::Desc desc;
   };
 
-  enum Slot { Vertices, Indices, Meshes, Instances, Transforms, Materials, Count };
+  enum Slot { Vertices, Indices, Meshes, Instances, Transforms, Materials, WireIndices, Count };
 
   void Upload(Slot slot, std::span<const std::byte> data, BufferUsage usage)
   {
@@ -286,6 +286,18 @@ void SceneMeshView::SetScene(IRenderDevice& device, const Scene& scene)
   {
     storage->Upload(MeshPageStorage::Vertices, AsBytes(vertices), BufferUsage::Vertex);
     storage->Upload(MeshPageStorage::Indices, AsBytes(indices), BufferUsage::Index);
+    if (m_wireframe)
+    {
+      if (indices.size() > UINT32_MAX / 2)
+        throw std::runtime_error("Wireframe mesh exceeds 32-bit draw limits");
+      std::vector<std::uint32_t> edges;
+      edges.reserve(indices.size() * 2);
+      for (std::size_t i = 0; i < indices.size(); i += 3)
+        edges.insert(edges.end(), {indices[i], indices[i + 1],
+                                   indices[i + 1], indices[i + 2],
+                                   indices[i + 2], indices[i]});
+      storage->Upload(MeshPageStorage::WireIndices, AsBytes(edges), BufferUsage::Index);
+    }
     storage->Upload(MeshPageStorage::Meshes, AsBytes(meshRecords), BufferUsage::Storage);
     storage->Upload(MeshPageStorage::Instances, AsBytes(instances), BufferUsage::Storage);
     storage->Upload(MeshPageStorage::Transforms, AsBytes(transforms), BufferUsage::Storage);
@@ -309,6 +321,8 @@ std::span<const MeshPage> SceneMeshView::BuildGraph(RenderGraph& graph)
   const auto& storage = *m_page.storage;
   m_page.vertices = storage.Import(graph, MeshPageStorage::Vertices, "Scene vertices");
   m_page.indices = storage.Import(graph, MeshPageStorage::Indices, "Scene indices");
+  if (m_wireframe)
+    m_page.wireIndices = storage.Import(graph, MeshPageStorage::WireIndices, "Scene wire indices");
   m_page.meshes = storage.Import(graph, MeshPageStorage::Meshes, "Scene meshes");
   m_page.instances = storage.Import(graph, MeshPageStorage::Instances, "Scene instances");
   m_page.transforms = storage.Import(graph, MeshPageStorage::Transforms, "Scene transforms");

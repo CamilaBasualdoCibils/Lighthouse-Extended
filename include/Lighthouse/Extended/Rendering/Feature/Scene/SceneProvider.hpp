@@ -19,13 +19,20 @@ public:
     requires std::derived_from<T, IMeshView>
   T& AddProvider(Args&&... args)
   {
-    auto provider = std::make_unique<T>(std::forward<Args>(args)...);
+    auto provider = std::make_shared<T>(std::forward<Args>(args)...);
     auto& result = *provider;
+    AddProvider(std::move(provider));
+    return result;
+  }
+
+  void AddProvider(std::shared_ptr<IMeshView> provider)
+  {
+    if (!provider)
+      throw std::invalid_argument("A scene view is required");
     if (m_scene)
       provider->SetScene(m_device, *m_scene);
     m_providers.push_back(std::move(provider));
     ++m_revision;
-    return result;
   }
 
   void SetScene(Scene scene);
@@ -35,7 +42,7 @@ public:
 private:
   IRenderDevice& m_device;
   std::optional<Scene> m_scene;
-  std::vector<std::unique_ptr<IMeshView>> m_providers;
+  std::vector<std::shared_ptr<IMeshView>> m_providers;
   std::uint64_t m_revision{};
 };
 } // namespace Lighthouse

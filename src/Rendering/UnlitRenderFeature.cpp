@@ -1,4 +1,5 @@
 #include <Lighthouse/Extended/Rendering/Feature/Unlit/UnlitRenderFeature.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Wireframe/WireframeRenderFeature.hpp>
 #include <Lighthouse/Engine/Assets/ShaderCompiler.hpp>
 #include <Lighthouse/Engine/Rendering/RenderMesh.hpp>
 
@@ -11,7 +12,7 @@ namespace
 constexpr auto colorFormat = ImageFormat::RGBA8Srgb;
 constexpr auto depthFormat = ImageFormat::Depth32;
 
-struct UnlitDraw
+struct SceneDraw
 {
   struct Camera
   {
@@ -19,8 +20,8 @@ struct UnlitDraw
     std::vector<DescriptorSetHandle> sets;
   };
 
-  explicit UnlitDraw(IRenderDevice& renderDevice) : device(renderDevice) {}
-  ~UnlitDraw()
+  SceneDraw(IRenderDevice& renderDevice, bool lines) : device(renderDevice), wireframe(lines) {}
+  ~SceneDraw()
   {
     for (const auto& camera : cameras)
     {
@@ -53,17 +54,23 @@ void main() {
   uv = texCoord;
 }
 )", {.stage = ShaderStage::Vertex}));
-    fragment = device.CreateShaderModule(ShaderCompiler::Compile(R"(#version 450
+    fragment = device.CreateShaderModule(ShaderCompiler::Compile(wireframe ? R"(#version 450
+layout(location=0) out vec4 color;
+void main() { color = vec4(0.32, 0.68, 0.95, 1); }
+)" : R"(#version 450
 layout(location=0) in vec2 uv;
 layout(set=0,binding=3) uniform sampler2D albedo;
 layout(location=0) out vec4 color;
 void main() { color = texture(albedo, uv); }
 )", {.stage = ShaderStage::Fragment}));
-    setLayout = device.CreateDescriptorSetLayout({.bindings = {
+    DescriptorSetLayoutDesc bindings{.bindings = {
         {.binding = 0, .type = DescriptorType::UniformBuffer, .stages = ShaderStageFlags::Vertex},
         {.binding = 1, .type = DescriptorType::StorageBuffer, .stages = ShaderStageFlags::Vertex},
-        {.binding = 2, .type = DescriptorType::StorageBuffer, .stages = ShaderStageFlags::Vertex},
-        {.binding = 3, .type = DescriptorType::CombinedImageSampler, .stages = ShaderStageFlags::Fragment}}});
+        {.binding = 2, .type = DescriptorType::StorageBuffer, .stages = ShaderStageFlags::Vertex}}};
+    if (!wireframe)
+      bindings.bindings.push_back({.binding = 3, .type = DescriptorType::CombinedImageSampler,
+                                   .stages = ShaderStageFlags::Fragment});
+    setLayout = device.CreateDescriptorSetLayout(bindings);
     layout = device.CreatePipelineLayout({.sets = {setLayout}, .drawIndex = true});
     pipeline = device.CreatePipeline({
         .vertexShader = vertex,
@@ -74,6 +81,7 @@ void main() { color = texture(albedo, uv); }
                             .offset = offsetof(MeshPage::Vertex, position)},
                            {.location = 1, .format = VertexFormat::Float2,
                             .offset = offsetof(MeshPage::Vertex, uv)}}},
+        .topology = wireframe ? PrimitiveTopology::LineList : PrimitiveTopology::TriangleList,
         .colorFormats = {colorFormat},
         .depthFormat = depthFormat,
         .layout = layout,
@@ -110,41 +118,49 @@ void main() { color = texture(albedo, uv); }
     for (const auto& page : pages)
     {
       commands.BindVertexBuffer(buffer(page.vertices), sizeof(MeshPage::Vertex));
-      commands.BindIndexBuffer(buffer(page.indices));
+      commands.BindIndexBuffer(buffer(wireframe ? page.wireIndices : page.indices));
       for (std::uint32_t j = 0; j < page.draws.size(); ++j)
       {
         const auto& draw = page.draws[j];
-        const auto& albedo = page.albedos[draw.albedo];
-        const auto view = resources.get<ImportedRenderGraphImage>(albedo.image).viewHandle;
+        const auto set = camera.sets[setIndex++];
         const std::array writes{
             DescriptorWrite{.binding = 0, .resource = DescriptorBufferInfo{camera.buffer}},
             DescriptorWrite{.binding = 1, .resource = DescriptorBufferInfo{buffer(page.instances)}},
-            DescriptorWrite{.binding = 2, .resource = DescriptorBufferInfo{buffer(page.transforms)}},
-            DescriptorWrite{.binding = 3, .resource = DescriptorImageInfo{view, albedo.sampler}}};
-        const auto set = camera.sets[setIndex++];
+            DescriptorWrite{.binding = 2, .resource = DescriptorBufferInfo{buffer(page.transforms)}}};
         device.UpdateDescriptorSet(set, writes);
+        if (!wireframe)
+        {
+          const auto& albedo = page.albedos[draw.albedo];
+          const auto view = resources.get<ImportedRenderGraphImage>(albedo.image).viewHandle;
+          const DescriptorWrite texture{.binding = 3,
+              .resource = DescriptorImageInfo{view, albedo.sampler}};
+          device.UpdateDescriptorSet(set, std::span(&texture, 1));
+        }
         commands.BindDescriptorSet(0, set);
         commands.SetDrawIndex(j);
-        commands.DrawIndexedRange(draw.indexCount, draw.firstIndex, 0);
+        const std::uint32_t indexMultiplier = wireframe ? 2 : 1;
+        commands.DrawIndexedRange(draw.indexCount * indexMultiplier,
+                                  draw.firstIndex * indexMultiplier, 0);
       }
     }
   }
 
   IRenderDevice& device;
+  bool wireframe;
   ShaderModuleHandle vertex{}, fragment{};
   DescriptorSetLayoutHandle setLayout{};
   PipelineLayoutHandle layout{};
   GraphicsPipelineHandle pipeline{};
   std::vector<Camera> cameras;
 };
-} // namespace
-
-RenderFeatureResult UnlitRenderFeature::BuildGraph(RenderFeatureBuildContext& context)
+RenderFeatureResult BuildSceneGraph(RenderFeatureBuildContext& context,
+                                    SceneProvider& scene, std::uint32_t colorOutput,
+                                    bool wireframe)
 {
   RenderFeatureResult result;
-  auto& colors = result.outputs[ColorOutput];
-  auto draw = std::make_shared<UnlitDraw>(context.device);
-  const auto pages = GetSceneProvider().BuildGraph({context.graph});
+  auto& colors = result.outputs[colorOutput];
+  auto draw = std::make_shared<SceneDraw>(context.device, wireframe);
+  const auto pages = scene.BuildGraph({context.graph});
   std::size_t drawCount = 0;
   for (const auto& page : pages)
     drawCount += page.draws.size();
@@ -160,24 +176,34 @@ RenderFeatureResult UnlitRenderFeature::BuildGraph(RenderFeatureBuildContext& co
       std::vector<MeshPage> pages;
     };
     const auto& pass = context.graph.AddPass<Pass>(
-        "Unlit",
-        [size, &pages](RenderGraph::Builder& builder, Pass& data)
+        wireframe ? "Wireframe" : "Unlit",
+        [size, &pages, wireframe](RenderGraph::Builder& builder, Pass& data)
         {
           data.pages = pages;
           for (auto& page : data.pages)
           {
             page.vertices = builder.Read(page.vertices);
-            page.indices = builder.Read(page.indices);
+            if (wireframe)
+            {
+              if (page.wireIndices == kInvalidGraphResource)
+                throw std::logic_error("Wireframe requires a SceneMeshView with wire indices enabled");
+              page.wireIndices = builder.Read(page.wireIndices);
+            }
+            else
+            {
+              page.indices = builder.Read(page.indices);
+              for (auto& albedo : page.albedos)
+                albedo.image = builder.Read(albedo.image);
+            }
             page.instances = builder.Read(page.instances);
             page.transforms = builder.Read(page.transforms);
-            for (auto& albedo : page.albedos)
-              albedo.image = builder.Read(albedo.image);
           }
           data.color = builder.Write(builder.Create<RenderGraphImage>(
-              "Unlit color", {size.x, size.y, colorFormat,
-                              ImageUsage::ColorAttachment | ImageUsage::TransferSource}));
+              wireframe ? "Wireframe color" : "Unlit color",
+              {size.x, size.y, colorFormat,
+               ImageUsage::Sampled | ImageUsage::ColorAttachment | ImageUsage::TransferSource}));
           data.depth = builder.Write(builder.Create<RenderGraphImage>(
-              "Unlit depth", {size.x, size.y, depthFormat, ImageUsage::DepthAttachment}));
+              "Scene depth", {size.x, size.y, depthFormat, ImageUsage::DepthAttachment}));
         },
         [draw, frame = context.frame, size, i](const Pass& data,
             FrameGraphPassResources& resources, RenderGraphExecutePassContext& execute)
@@ -200,5 +226,16 @@ RenderFeatureResult UnlitRenderFeature::BuildGraph(RenderFeatureBuildContext& co
                       .format = colorFormat, .encoding = RenderColorEncoding::SRGB});
   }
   return result;
+}
+} // namespace
+
+RenderFeatureResult UnlitRenderFeature::BuildGraph(RenderFeatureBuildContext& context)
+{
+  return BuildSceneGraph(context, GetSceneProvider(), ColorOutput, false);
+}
+
+RenderFeatureResult WireframeRenderFeature::BuildGraph(RenderFeatureBuildContext& context)
+{
+  return BuildSceneGraph(context, GetSceneProvider(), ColorOutput, true);
 }
 } // namespace Lighthouse

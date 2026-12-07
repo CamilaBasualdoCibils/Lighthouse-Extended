@@ -1,11 +1,13 @@
 #include <Lighthouse/Backends/IO/GLFW/GLFWBackend.hpp>
 #include <Lighthouse/Backends/IO/OpenXR/OpenXRBackend.hpp>
+#include <Lighthouse/Engine/Assets/ShaderCompiler.hpp>
 #include <Lighthouse/Engine/Rendering/RenderGraphComposer.hpp>
 #include <Lighthouse/Engine/Rendering/XRView.hpp>
 #include <Lighthouse/Extended/Core/ApplicationExtended.hpp>
 #include <Lighthouse/Extended/Rendering/Renderer.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Scene/SceneProvider.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Unlit/UnlitRenderFeature.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Wireframe/WireframeRenderFeature.hpp>
 #include <Lighthouse/Extended/Resources/Resource.hpp>
 #include <Lighthouse/Extended/World/Entity/MeshRender.hpp>
 #include <Lighthouse/Extended/World/Entity/Transform.hpp>
@@ -18,6 +20,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <optional>
 #include <iostream>
@@ -30,6 +33,217 @@ namespace
 using namespace Lighthouse;
 
 constexpr float eyeHeight = 1.65f;
+
+class CardStencilView final : public IRenderView
+{
+public:
+  CardStencilView(XRView& xr, const RenderViewFamily& frame, const std::array<Mat4, 3>& cards)
+      : xr(xr), frame(frame), cards(cards) {}
+
+  void BuildGraph(ViewBuildContext& context) override
+  {
+    auto draw = std::make_shared<CardDraw>(context.device);
+    draw->Initialize(xr.Targets().size());
+    gpu = draw;
+    stencil.clear();
+    for (std::size_t i = 0; i < xr.Targets().size(); ++i)
+    {
+      const auto width = xr.Targets()[i].width;
+      const auto height = xr.Targets()[i].height;
+      struct Pass { RenderGraphResource mask, scratch; };
+      const auto& pass = context.graph.AddPass<Pass>(
+          "Write card stencil IDs",
+          [=](RenderGraph::Builder& builder, Pass& data)
+          {
+            data.mask = builder.Write(builder.Create<RenderGraphImage>("Card stencil",
+                {width, height, stencilFormat, ImageUsage::DepthStencilAttachment}));
+            // The OpenGL backend requires a color attachment for every pass.
+            data.scratch = builder.Write(builder.Create<RenderGraphImage>("Stencil scratch",
+                {width, height, ImageFormat::R8, ImageUsage::ColorAttachment}));
+          },
+          [this, draw, i, width, height](const Pass& data, FrameGraphPassResources& resources,
+                                        RenderGraphExecutePassContext& execute)
+          {
+            if (!frame.active)
+              return;
+            const auto& eye = draw->eyes[i];
+            std::array<Mat4, 3> mvp;
+            for (std::size_t card = 0; card < cards.size(); ++card)
+              mvp[card] = frame.views[i].ViewProjection() * cards[card];
+            auto mapped = draw->device.MapMemory(eye.matrices);
+            std::memcpy(mapped.data(), mvp.data(), sizeof(mvp));
+            draw->device.FlushMappedMemoryRange(eye.matrices, 0, sizeof(mvp));
+            draw->device.UnmapMemory(eye.matrices);
+
+            const auto mask = resources.get<RenderGraphImage>(data.mask).viewHandle;
+            auto& cmd = *execute.commandList;
+            cmd.BeginRendering({
+                .colorAttachment = resources.get<RenderGraphImage>(data.scratch).viewHandle,
+                .depthAttachment = mask, .clearColor = true, .clearDepth = true,
+                .width = width, .height = height, .stencilAttachment = mask});
+            cmd.BindPipeline(draw->maskPipeline);
+            cmd.BindDescriptorSet(0, eye.maskSet);
+            for (std::uint32_t card = 0; card < cards.size(); ++card)
+            {
+              cmd.SetDrawIndex(card);
+              cmd.SetStencilReference(card + 1);
+              cmd.Draw(PrimitiveTopology::TriangleList, 6, 0);
+            }
+            cmd.EndRendering();
+          });
+      stencil.push_back(pass.mask);
+    }
+  }
+
+  RenderGraphResource Composite(RenderGraph& graph, std::size_t eye,
+                                const RenderOutputTarget& background, RenderGraphResource overlay)
+  {
+    struct Pass { RenderGraphResource color, source, mask; };
+    return graph.AddPass<Pass>(
+        "Show wireframe through left card",
+        [&](RenderGraph::Builder& builder, Pass& data)
+        {
+          data.color = builder.Write(background.image);
+          data.source = builder.Read(overlay);
+          data.mask = builder.Read(stencil.at(eye));
+        },
+        [this, draw = gpu, eye, size = background.viewport](const Pass& data,
+            FrameGraphPassResources& resources, RenderGraphExecutePassContext& execute)
+        {
+          if (!frame.active)
+            return;
+          const auto mask = resources.get<RenderGraphImage>(data.mask).viewHandle;
+          const auto source = resources.get<RenderGraphImage>(data.source).viewHandle;
+          const DescriptorWrite texture{.binding = 1,
+              .resource = DescriptorImageInfo{source, draw->sampler}};
+          const auto set = draw->eyes[eye].compositeSet;
+          draw->device.UpdateDescriptorSet(set, std::span(&texture, 1));
+          auto& cmd = *execute.commandList;
+          const std::array barriers{
+              MemoryBarrierDesc{
+                  .srcStageMask = PipelineStage::ColorAttachmentOutput,
+                  .srcAccessMask = PipelineAccess::ColorAttachmentWrite,
+                  .dstStageMask = PipelineStage::ColorAttachmentOutput,
+                  .dstAccessMask = {PipelineAccess::ColorAttachmentRead, PipelineAccess::ColorAttachmentWrite}},
+              MemoryBarrierDesc{
+                  .srcStageMask = {PipelineStage::EarlyFragmentTests, PipelineStage::LateFragmentTests},
+                  .srcAccessMask = PipelineAccess::DepthStencilAttachmentWrite,
+                  .dstStageMask = {PipelineStage::EarlyFragmentTests, PipelineStage::LateFragmentTests},
+                  .dstAccessMask = PipelineAccess::DepthStencilAttachmentRead}};
+          cmd.PipelineBarrier({.memoryBarriers = barriers});
+          cmd.BeginRendering({
+              .colorAttachment = resources.get<RenderGraphImage>(data.color).viewHandle,
+              .depthAttachment = mask, .width = size.width, .height = size.height,
+              .stencilAttachment = mask});
+          cmd.BindPipeline(draw->compositePipeline);
+          cmd.BindDescriptorSet(0, set);
+          cmd.SetDrawIndex(0);
+          cmd.SetStencilReference(1);
+          cmd.Draw(PrimitiveTopology::TriangleList, 6, 0);
+          cmd.EndRendering();
+        }).color;
+  }
+
+private:
+  static constexpr auto stencilFormat = ImageFormat::Depth24Stencil8;
+  struct CardDraw
+  {
+    struct Eye
+    {
+      BufferHandle matrices;
+      DescriptorSetHandle maskSet, compositeSet;
+    };
+
+    explicit CardDraw(IRenderDevice& device) : device(device) {}
+    ~CardDraw()
+    {
+      for (const auto& eye : eyes)
+      {
+        if (eye.maskSet) device.DestroyDescriptorSet(eye.maskSet);
+        if (eye.compositeSet) device.DestroyDescriptorSet(eye.compositeSet);
+        if (eye.matrices) device.DestroyBuffer(eye.matrices);
+      }
+      if (maskPipeline) device.DestroyPipeline(maskPipeline);
+      if (compositePipeline) device.DestroyPipeline(compositePipeline);
+      if (maskLayout) device.DestroyPipelineLayout(maskLayout);
+      if (compositeLayout) device.DestroyPipelineLayout(compositeLayout);
+      if (maskSetLayout) device.DestroyDescriptorSetLayout(maskSetLayout);
+      if (compositeSetLayout) device.DestroyDescriptorSetLayout(compositeSetLayout);
+      if (sampler) device.DestroySampler(sampler);
+      if (vertex) device.DestroyModule(vertex);
+      if (maskFragment) device.DestroyModule(maskFragment);
+      if (compositeFragment) device.DestroyModule(compositeFragment);
+    }
+
+    void Initialize(std::size_t eyeCount)
+    {
+      vertex = device.CreateShaderModule(ShaderCompiler::Compile(R"(#version 450
+layout(set=0,binding=0) uniform Cards { mat4 mvp[3]; } cards;
+layout(push_constant) uniform DrawIndex { uint index; } EESG_draw;
+void main() {
+  const vec2 corners[6] = vec2[6](vec2(-.5,-.5), vec2(.5,-.5), vec2(.5,.5),
+                                  vec2(-.5,-.5), vec2(.5,.5), vec2(-.5,.5));
+  gl_Position = cards.mvp[EESG_draw.index] * vec4(corners[gl_VertexIndex], 0, 1);
+}
+)", {.stage = ShaderStage::Vertex}));
+      maskFragment = device.CreateShaderModule(ShaderCompiler::Compile(R"(#version 450
+layout(location=0) out float scratch;
+void main() { scratch = 0; }
+)", {.stage = ShaderStage::Fragment}));
+      compositeFragment = device.CreateShaderModule(ShaderCompiler::Compile(R"(#version 450
+layout(set=0,binding=1) uniform sampler2D overlay;
+layout(location=0) out vec4 color;
+void main() { color = texelFetch(overlay, ivec2(gl_FragCoord.xy), 0); }
+)", {.stage = ShaderStage::Fragment}));
+
+      const auto matrices = DescriptorBindingDesc{
+          .binding = 0, .type = DescriptorType::UniformBuffer, .stages = ShaderStageFlags::Vertex};
+      maskSetLayout = device.CreateDescriptorSetLayout({.bindings = {matrices}});
+      compositeSetLayout = device.CreateDescriptorSetLayout({.bindings = {
+          matrices,
+          {.binding = 1, .type = DescriptorType::CombinedImageSampler, .stages = ShaderStageFlags::Fragment}}});
+      maskLayout = device.CreatePipelineLayout({.sets = {maskSetLayout}, .drawIndex = true});
+      compositeLayout = device.CreatePipelineLayout({.sets = {compositeSetLayout}, .drawIndex = true});
+      maskPipeline = device.CreatePipeline({
+          .vertexShader = vertex, .fragmentShader = maskFragment,
+          .colorFormats = {ImageFormat::R8},
+          .depthFormat = stencilFormat, .stencilFormat = stencilFormat, .layout = maskLayout,
+          .depthStencil = {.depthTest = true, .depthWrite = true, .stencil = StencilMode::Write}});
+      compositePipeline = device.CreatePipeline({
+          .vertexShader = vertex, .fragmentShader = compositeFragment,
+          .colorFormats = {ImageFormat::RGBA8Srgb},
+          .depthFormat = stencilFormat, .stencilFormat = stencilFormat, .layout = compositeLayout,
+          .depthStencil = {.stencil = StencilMode::Equal}});
+      sampler = device.CreateSampler({});
+      eyes.resize(eyeCount);
+      for (auto& eye : eyes)
+      {
+        eye.matrices = device.CreateBuffer({
+            .size = sizeof(Mat4) * 3, .usage = BufferUsage::Uniform,
+            .memory = {.requiredAccess = MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
+        eye.maskSet = device.CreateDescriptorSet({maskSetLayout});
+        eye.compositeSet = device.CreateDescriptorSet({compositeSetLayout});
+        const DescriptorWrite matricesWrite{.resource = DescriptorBufferInfo{eye.matrices}};
+        device.UpdateDescriptorSet(eye.maskSet, std::span(&matricesWrite, 1));
+        device.UpdateDescriptorSet(eye.compositeSet, std::span(&matricesWrite, 1));
+      }
+    }
+
+    IRenderDevice& device;
+    ShaderModuleHandle vertex, maskFragment, compositeFragment;
+    DescriptorSetLayoutHandle maskSetLayout, compositeSetLayout;
+    PipelineLayoutHandle maskLayout, compositeLayout;
+    GraphicsPipelineHandle maskPipeline, compositePipeline;
+    SamplerHandle sampler;
+    std::vector<Eye> eyes;
+  };
+
+  XRView& xr;
+  const RenderViewFamily& frame;
+  const std::array<Mat4, 3>& cards;
+  std::shared_ptr<CardDraw> gpu;
+  std::vector<RenderGraphResource> stencil;
+};
 
 class XRRenderFeatures final : public IApplicationExtended
 {
@@ -161,7 +375,7 @@ class XRRenderFeatures final : public IApplicationExtended
     for (std::size_t i = 0; i < panels.size(); ++i)
     {
       const auto center = position + Vec3(0, eyeHeight - 0.22f, 0) +
-                          forward * 1.25f + right * (static_cast<float>(i) - 1) * 0.4f;
+                          forward * 0.8f + right * (static_cast<float>(i) - 1) * 0.4f;
       panels[i].Get<Transform>().SetMatrix(
           Mat4(Vec4(right * 0.32f, 0), Vec4(0, 0.23f, 0, 0),
                Vec4(-forward, 0), Vec4(center, 1)));
@@ -202,6 +416,8 @@ class XRRenderFeatures final : public IApplicationExtended
   SceneMeshView* interactionMeshes{};
   bool placed{};
   bool interactionChanged{};
+  RenderViewFamily frameViews;
+  std::array<Mat4, 3> cardTransforms{Mat4(0), Mat4(0), Mat4(0)};
 
   void OnStartExtended() override
   {
@@ -260,9 +476,14 @@ class XRRenderFeatures final : public IApplicationExtended
         transform.SetParent(origin.ID());
     }
 
-    auto& output = GetRenderer().CreateView();
-    auto provider = std::make_shared<SceneProvider>(*composer.GetRenderDevice());
-    auto& courtyardMeshes = provider->AddProvider<SceneMeshView>();
+    auto& wireframe = GetRenderer().CreateGraphOutputView();
+    auto& unlit = GetRenderer().CreateGraphOutputView();
+    auto& device = *composer.GetRenderDevice();
+    auto unlitProvider = std::make_shared<SceneProvider>(device);
+    auto wireProvider = std::make_shared<SceneProvider>(device);
+    auto courtyardMeshes = std::make_shared<SceneMeshView>(true);
+    wireProvider->AddProvider(courtyardMeshes);
+    unlitProvider->AddProvider(courtyardMeshes);
     const auto input = GetInputSystem().CreateActionSet("Controller panels");
     CreateInteractionEntities();
     for (std::size_t i = 0; i < hands.size(); ++i)
@@ -280,12 +501,13 @@ class XRRenderFeatures final : public IApplicationExtended
       }
     }
     input->SetEnabled(true);
-    courtyardMeshes.SetScene(*composer.GetRenderDevice(), scene);
-    interactionMeshes = &provider->AddProvider<SceneMeshView>();
+    courtyardMeshes->SetScene(device, scene);
+    interactionMeshes = &unlitProvider->AddProvider<SceneMeshView>();
     interactionMeshes->SetScene(*composer.GetRenderDevice(), objects);
-    output.SetRenderFeature<UnlitRenderFeature>(std::move(provider));
+    wireframe.SetRenderFeature<WireframeRenderFeature>(std::move(wireProvider));
+    unlit.SetRenderFeature<UnlitRenderFeature>(std::move(unlitProvider));
 
-    output.SetViewFamily([this, xr]
+    wireframe.SetViewFamily([this, xr]
     {
       RenderViewFamily family;
       family.grouping = RenderViewGrouping::Stereo;
@@ -312,11 +534,19 @@ class XRRenderFeatures final : public IApplicationExtended
         }
         family.views.push_back(view);
       }
-      return family;
+      frameViews = std::move(family);
+      return frameViews;
     });
+    unlit.SetViewFamily([this] { return frameViews; });
+    auto* masks = composer.GetView<CardStencilView>(
+        composer.CreateView<CardStencilView>(*xr, frameViews, cardTransforms));
 
-    composer.AddLambdaTechnique([xr, window, &output](TechniqueBuildContext& context)
+    composer.AddLambdaTechnique([xr, window, masks, &wireframe, &unlit](TechniqueBuildContext& context)
     {
+      auto colors = unlit.GetResult().outputs.at(UnlitRenderFeature::ColorOutput);
+      const auto& wireColors = wireframe.GetResult().outputs.at(WireframeRenderFeature::ColorOutput);
+      for (std::size_t i = 0; i < colors.size(); ++i)
+        colors[i].image = masks->Composite(context.graph, i, colors[i], wireColors[i].image);
       struct Pass
       {
         std::vector<RenderOutputTarget> colors;
@@ -324,10 +554,10 @@ class XRRenderFeatures final : public IApplicationExtended
         RenderGraphResource window;
       };
       context.graph.AddPass<Pass>(
-          "Blit unlit to XR and window",
+          "Blit composited scene to XR and window",
           [&](RenderGraph::Builder& builder, Pass& pass)
           {
-            pass.colors = output.GetResult().outputs.at(UnlitRenderFeature::ColorOutput);
+            pass.colors = colors;
             for (auto& color : pass.colors)
               color.image = builder.Read(color.image);
             for (auto eye : xr->TargetResources())
@@ -376,6 +606,8 @@ public:
     if (interactionChanged)
     {
       interactionMeshes->SetScene(*composer.GetRenderDevice(), objects);
+      for (std::size_t i = 0; i < panels.size(); ++i)
+        cardTransforms[i] = panels[i].Get<Transform>().GetMatrix();
       composer.Compile();
       interactionChanged = false;
     }
