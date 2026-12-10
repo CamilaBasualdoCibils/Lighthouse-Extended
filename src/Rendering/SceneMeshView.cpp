@@ -248,7 +248,7 @@ void SceneMeshView::SetScene(IRenderDevice& device, const Scene& scene)
     instances.emplace_back(record, record, 0, 0);
     transforms.push_back(world);
     for (const auto& vertex : mesh.vertices)
-      vertices.push_back({vertex.position, vertex.uv});
+      vertices.push_back({vertex.position, vertex.uv, vertex.normal});
     for (std::size_t i = 0; i < count; ++i)
     {
       const auto index = mesh.indices.empty() ? i : mesh.indices[i];

@@ -10,6 +10,8 @@ namespace Lighthouse::Extended::Materials
 void RegisterBuiltinNodes(MaterialSystem&);
 void RegisterSurface(MaterialSystem&);
 void RegisterSurfaceUnlitType(MaterialSystem&);
+void RegisterSurfaceLitType(MaterialSystem&);
+void RegisterSurfaceLitModels(MaterialSystem&);
 void RegisterSurfaceUnlitModel(MaterialSystem&);
 
 namespace
@@ -37,6 +39,8 @@ void MaterialSystem::RegisterBuiltins()
   RegisterSurface(*this);
   RegisterSurfaceUnlitType(*this);
   RegisterSurfaceUnlitModel(*this);
+  RegisterSurfaceLitType(*this);
+  RegisterSurfaceLitModels(*this);
   RegisterBuiltinNodes(*this);
 }
 

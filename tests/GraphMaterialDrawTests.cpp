@@ -1,8 +1,11 @@
 #include <Lighthouse/Engine/Rendering/RenderGraphComposer.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Forward/ForwardRenderFeature.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Unlit/UnlitRenderFeature.hpp>
+#include <Lighthouse/Extended/Rendering/Materials/Serialization/MaterialYaml.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Wireframe/WireframeRenderFeature.hpp>
 #include <Lighthouse/Extended/Rendering/Renderer.hpp>
 #include <Lighthouse/Extended/Resources/Resource.hpp>
+#include <Lighthouse/Extended/World/Entity/Light.hpp>
 #include <Lighthouse/Extended/World/Entity/MeshRender.hpp>
 #include <Lighthouse/Extended/World/Entity/Transform.hpp>
 
@@ -161,6 +164,116 @@ void Run(std::unique_ptr<IRenderDevice> device)
     foundEdge |= std::to_integer<unsigned>(wirePixels[offset + 2]) > 230;
   Check(foundEdge, "Wireframe did not draw the mesh with its own shader");
 }
+void RunForward(std::unique_ptr<IRenderDevice> device)
+{
+  const auto paint = [](std::string_view model, std::string_view outputs)
+  {
+    auto yaml = "version: 1\nid: test." + std::string(model) + "\nname: Test Paint\n"
+        "domain: lighthouse.surface\nshadingType: lighthouse.lit\nshadingModel: " + std::string(model) +
+        "\noutputs:\n" + std::string(outputs);
+    return MaterialResource::FromGraph(Graph::ParseMaterialYaml(YAML::Load(yaml))).Instantiate();
+  };
+  auto lambert = MaterialResource::FromGraph(Graph::ParseMaterialYaml(YAML::Load(R"(
+version: 1
+id: test.lambert
+name: Lambert Paint
+domain: lighthouse.surface
+shadingType: lighthouse.lit
+shadingModel: lighthouse.lambert
+parameters:
+  Tint: {type: float3, default: [1, 0, 0]}
+outputs:
+  Color: {parameter: Tint}
+)"))).Instantiate();
+  const auto phong = paint("lighthouse.phong",
+      "  DiffuseColor: {value: [0, 0, 0]}\n  SpecularColor: {value: [0, 0.5, 0]}\n");
+  const auto cookTorrance = paint("lighthouse.cook_torrance",
+      "  BaseColor: {value: [0, 0, 1]}\n  Metallic: {value: 1}\n  Roughness: {value: 0.7}\n");
+
+  Mesh3D quad;
+  quad.vertices = {{{-.24f, -.5f, .5f}, {0, 0, 1}, {0, 0}},
+                   {{.24f, -.5f, .5f}, {0, 0, 1}, {1, 0}},
+                   {{.24f, .5f, .5f}, {0, 0, 1}, {1, 1}},
+                   {{-.24f, .5f, .5f}, {0, 0, 1}, {0, 1}}};
+  quad.indices = {0, 1, 2, 0, 2, 3};
+  auto mesh = ModelResource::FromData(quad);
+  for (auto& vertex : quad.vertices)
+    if (vertex.position.x > 0)
+      vertex.normal = Vec3(1.0f, 0.0f, 0.0f);
+  const auto smoothMesh = ModelResource::FromData(std::move(quad));
+  Scene scene("Forward materials");
+  const auto addObject = [&](const char* name, float x, MaterialHandle material, const ModelHandle& model)
+  {
+    auto entity = scene.CreateEntity(name);
+    entity.Add<Transform>().SetPos({x, 0, 0});
+    entity.Add<MeshRender>(model, material);
+  };
+  addObject("Lambert", -.6f, lambert, smoothMesh);
+  addObject("Ignored unlit", 0, MaterialResource::FromData(), mesh);
+  addObject("Phong", 0, phong, mesh);
+  addObject("Cook-Torrance", .6f, cookTorrance, mesh);
+  auto light = scene.CreateEntity("Key light");
+  light.Add<Transform>();
+  light.Add<Light>().intensity = 1.5f;
+  scene.CreateEntity("Disabled light").Add<Light>().enabled = false;
+
+  RenderGraphComposer composer(std::move(device));
+  auto& gpu = *composer.GetRenderDevice();
+  auto provider = std::make_shared<SceneProvider>(gpu);
+  provider->AddProvider<SceneMeshView>();
+  provider->SetScene(scene);
+  provider->AddProvider<SceneLightView>();
+
+  const auto technique = composer.AddTechnique<Renderer>();
+  auto& view = composer.GetTechnique(technique)->CreateGraphOutputView();
+  view.SetViewFamily({{RenderViewData{.id = 1, .cameraPosition = {0, 0, 2}, .resolution = {size, size}}}});
+  view.SetRenderFeature<ForwardRenderFeature>(provider);
+  ImageHandle rendered{};
+  composer.AddLambdaTechnique([&](TechniqueBuildContext& context)
+  {
+    const auto color = view.GetResult().outputs.at(ForwardRenderFeature::ColorOutput).front().image;
+    context.graph.AddPass<RenderGraphResource>("Readback Forward materials",
+        [color](RenderGraph::Builder& builder, RenderGraphResource& image)
+        {
+          image = builder.Read(color);
+          builder.SetSideEffect();
+        },
+        [&](RenderGraphResource image, FrameGraphPassResources& resources, RenderGraphExecutePassContext&)
+        {
+          rendered = resources.get<RenderGraphImage>(image).handle;
+        });
+  });
+  const auto render = [&]
+  {
+    composer.Compile();
+    composer.Render();
+    gpu.WaitIdle();
+    return gpu.ReadImage(rendered);
+  };
+  const auto lit = render();
+  const auto channel = [](const auto& pixels, std::size_t x, std::size_t component)
+  {
+    return std::to_integer<unsigned>(pixels.at((size / 2 * size + x) * 4 + component));
+  };
+  Check(channel(lit, 13, 0) > 40 && channel(lit, 13, 1) < 10, "Lambert did not shade the red object");
+  Check(channel(lit, 8, 0) > channel(lit, 18, 0) + 20, "Forward did not interpolate the Lambert vertex normals");
+  Check(channel(lit, 32, 1) > 40 && channel(lit, 32, 0) < 10, "Phong did not produce the green highlight");
+  Check(channel(lit, 51, 2) > 40 && channel(lit, 51, 0) < 10, "Cook–Torrance did not shade the blue metal");
+
+  lambert.SetParameter("Tint", Vec3(0, 1, 0));
+  composer.Render();
+  gpu.WaitIdle();
+  const auto updated = gpu.ReadImage(rendered);
+  Check(channel(updated, 13, 1) > 40 && channel(updated, 13, 0) < 10 && !view.NeedsRebuild(),
+        "Forward should update a material instance without rebuilding the graph");
+
+  scene.Registry().get<Light>(light.ID()).enabled = false;
+  provider->SetScene(scene);
+  const auto dark = render();
+  Check(channel(dark, 13, 0) == 0 && channel(dark, 32, 1) == 0 && channel(dark, 51, 2) == 0,
+        "Forward materials should be dark with no enabled lights");
+}
+
 }
 
 int main(int argc, char** argv)
@@ -180,12 +293,15 @@ try
   std::string diagnostic;
   if (!backend->Initialize(diagnostic))
     throw std::runtime_error(diagnostic);
-  Run(backend->CreateDevice({.applicationName = "Lighthouse graph material test",
+  auto device = backend->CreateDevice({.applicationName = "Lighthouse graph material test",
       .queues = {{.capabilities = Lighthouse::RenderQueueCapability::Graphics |
                                   Lighthouse::RenderQueueCapability::Transfer,
-                  .minCount = 1}}}));
+                  .minCount = 1}}});
+  if (argc > 2 && std::string_view(argv[2]) == "Forward")
+    RunForward(std::move(device));
+  else
+    Run(std::move(device));
   backend->Shutdown();
-  std::cout << name << " drew a red graph material through MeshRender and updated it to green.\n";
   return 0;
 }
 catch (const std::exception& error)

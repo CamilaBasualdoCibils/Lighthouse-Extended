@@ -105,3 +105,51 @@ The default importer uses Surface Unlit Standard. It warns when approximating
 other shading models with an Unlit preview or skipping source settings such as
 alpha masking and blending. Required glTF extensions outside the parser's
 supported set remain load errors.
+
+## Forward rendering
+
+Forward draws opaque Surface Lit objects individually from the existing mesh
+view into a color and depth target. It interpolates vertex normals when supplied
+and uses triangle normals for geometry without them. It sums direct lighting from up to 256 enabled directional, point, and spot lights.
+
+```cpp
+auto provider = std::make_shared<Lighthouse::SceneProvider>(device);
+provider->AddProvider<Lighthouse::SceneMeshView>();
+provider->AddProvider<Lighthouse::SceneLightView>();
+provider->SetScene(scene);
+view.SetRenderFeature<Lighthouse::ForwardRenderFeature>(provider);
+```
+
+Assign a Lit material instance to each object's `MeshRender`. Set a
+`Light` component's color and intensity, and use its entity's `Transform`
+for position and direction. An unrotated light emits along local −Z. `SceneLightView` packs and uploads the
+lights. Forward reads its buffer through the render graph.
+
+```yaml
+version: 1
+id: example.matte
+name: Matte
+domain: lighthouse.surface
+shadingType: lighthouse.lit
+shadingModel: lighthouse.lambert
+outputs:
+  Color:
+    value: [0.7, 0.2, 0.1]
+```
+
+| Shading model | Graph outputs |
+| --- | --- |
+| `lighthouse.lambert` | `Color` |
+| `lighthouse.phong` | `DiffuseColor`, `SpecularColor`, `Shininess` |
+| `lighthouse.cook_torrance` | `BaseColor`, `Metallic`, `Roughness` |
+
+A Surface Lit model exports `EvaluateLight` to evaluate its material result
+for one normal, view direction, and light direction. Forward supplies those
+directions through its own shader and handles light intensity and attenuation.
+The feature draws Surface Lit graph materials. Texture sampling, transparency,
+and shadows are outside this pass. Call
+`SceneProvider::SetScene` when changing the light snapshot.
+
+Run `LighthouseExtendedMaterialsExample` to open the Forward sphere scene.
+The columns show Lambert, Phong, and Cook–Torrance, with two distinct materials
+per column. The headless material validation remains a separate test target.

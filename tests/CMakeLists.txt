@@ -29,6 +29,8 @@ if(TARGET Lighthouse::OpenGLBackend OR TARGET Lighthouse::VulkanBackend)
                 LIGHTHOUSE_TEST_${backend_upper})
             add_test(NAME LighthouseExtendedGraphMaterialDraw${backend}
                 COMMAND LighthouseExtendedGraphMaterialDrawTests ${backend})
+            add_test(NAME LighthouseExtendedForwardDraw${backend}
+                COMMAND LighthouseExtendedGraphMaterialDrawTests ${backend} Forward)
         endif()
     endforeach()
 endif()

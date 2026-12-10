@@ -1,271 +1,212 @@
-#include <Lighthouse/Extended/Rendering/Materials/MaterialSystem.hpp>
-#include <Lighthouse/Extended/Rendering/Materials/Serialization/MaterialYaml.hpp>
-#include <Lighthouse/Extended/EmbeddedResources.hpp>
+#include <Lighthouse/Backends/IO/GLFW/GLFWBackend.hpp>
+#include <Lighthouse/Engine/Engine.hpp>
+#include <Lighthouse/Extended/Core/ApplicationExtended.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Forward/ForwardRenderFeature.hpp>
+#include <Lighthouse/Extended/Rendering/Renderer.hpp>
+#include <Lighthouse/Extended/World/Entity/Light.hpp>
+#include <Lighthouse/Extended/World/Entity/MeshRender.hpp>
+#include <Lighthouse/Extended/World/Entity/Transform.hpp>
 
-#include <Lighthouse/Engine/Assets/Assets.hpp>
-#include <chrono>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <slang.h>
-#include <slang-com-ptr.h>
-#include <slang-cpp-prelude.h>
-#include <stdexcept>
+#ifdef LIGHTHOUSE_MATERIALS_OPENGL
+#include <Lighthouse/Backends/Render/OpenGL/OpenGLBackend.hpp>
+#endif
+#ifdef LIGHTHOUSE_MATERIALS_VULKAN
+#include <Lighthouse/Backends/Render/Vulkan/VulkanBackend.hpp>
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <glm/ext/matrix_clip_space.hpp>
+#include <glm/ext/matrix_transform.hpp>
+#include <glm/gtc/constants.hpp>
 
 namespace
 {
-using namespace Lighthouse::Extended;
-using namespace Lighthouse::Extended::Materials;
+using namespace Lighthouse;
+namespace Graph = Extended::Materials;
 
-void Check(bool condition, std::string_view message)
+ModelHandle MakeSphere()
 {
-  if (!condition)
-    throw std::runtime_error(std::string(message));
-}
-
-void Reject(auto operation, std::string_view message)
-{
-  try
+  constexpr std::uint32_t rings = 48;
+  constexpr std::uint32_t segments = 96;
+  Mesh3D mesh;
+  for (std::uint32_t ring = 0; ring <= rings; ++ring)
   {
-    operation();
+    const auto v = float(ring) / rings;
+    const auto latitude = glm::pi<float>() * v;
+    const auto radius = std::sin(latitude);
+    for (std::uint32_t segment = 0; segment <= segments; ++segment)
+    {
+      const auto u = float(segment) / segments;
+      const auto longitude = glm::two_pi<float>() * u;
+      const Vec3 position{radius * std::cos(longitude), std::cos(latitude), radius * std::sin(longitude)};
+      mesh.vertices.push_back({position, position, {u, v}});
+    }
   }
-  catch (const std::exception& error)
-  {
-    Check(std::string_view(error.what()).find(message) != std::string_view::npos,
-          "Unexpected diagnostic: " + std::string(error.what()));
-    return;
-  }
-  throw std::runtime_error("Expected rejection containing: " + std::string(message));
+  for (std::uint32_t ring = 0; ring < rings; ++ring)
+    for (std::uint32_t segment = 0; segment < segments; ++segment)
+    {
+      const auto first = ring * (segments + 1) + segment;
+      const auto next = first + segments + 1;
+      if (ring > 0)
+        mesh.indices.insert(mesh.indices.end(), {first, first + 1, next});
+      if (ring + 1 < rings)
+        mesh.indices.insert(mesh.indices.end(), {first + 1, next + 1, next});
+    }
+  return ModelResource::FromData(std::move(mesh));
 }
 
-std::string ExampleSource(const MaterialModule& material)
+MaterialHandle MakeMaterial(const char* id, const char* name, const char* model,
+                            Graph::ParameterValues properties)
 {
-  return "#define LIGHTHOUSE_MATERIAL_MODULE " + material.evaluation.name +
-      "\n" +
-      Lighthouse::ExtendedEmbedded::ReadText("examples/materials/Evaluate.slang");
+  Graph::Material material{.id = id, .name = name,
+      .domain = "lighthouse.surface", .shadingType = "lighthouse.lit", .shadingModel = model};
+  for (const auto& [property, value] : properties)
+  {
+    material.parameters.emplace(property, Graph::MaterialParameter{Graph::TypeOf(value), value});
+    material.graph.outputs.emplace(property, Graph::ParameterReference{property});
+  }
+  return MaterialResource::FromGraph(std::move(material)).Instantiate();
 }
 
-class CpuEvaluation
+Scene MakeScene()
+{
+  Scene scene("Forward material spheres");
+  const auto sphere = MakeSphere();
+  const std::array materials{
+      MakeMaterial("example.lambert.terracotta", "Terracotta", "lighthouse.lambert",
+                   {{"Color", Vec3(.76f, .22f, .10f)}}),
+      MakeMaterial("example.phong.jade", "Glazed Jade", "lighthouse.phong",
+                   {{"DiffuseColor", Vec3(.045f, .35f, .19f)},
+                    {"SpecularColor", Vec3(.30f, .38f, .31f)}, {"Shininess", 40.0f}}),
+      MakeMaterial("example.cook_torrance.brass", "Brushed Brass", "lighthouse.cook_torrance",
+                   {{"BaseColor", Vec3(.83f, .54f, .18f)}, {"Metallic", 1.0f}, {"Roughness", .36f}}),
+      MakeMaterial("example.lambert.indigo", "Indigo", "lighthouse.lambert",
+                   {{"Color", Vec3(.08f, .16f, .64f)}}),
+      MakeMaterial("example.phong.rose", "Rose Enamel", "lighthouse.phong",
+                   {{"DiffuseColor", Vec3(.59f, .10f, .23f)},
+                    {"SpecularColor", Vec3(.55f, .42f, .48f)}, {"Shininess", 128.0f}}),
+      MakeMaterial("example.cook_torrance.silver", "Satin Silver", "lighthouse.cook_torrance",
+                   {{"BaseColor", Vec3(.64f, .72f, .80f)}, {"Metallic", 1.0f}, {"Roughness", .54f}}),
+  };
+  for (std::size_t i = 0; i < materials.size(); ++i)
+  {
+    auto sphereEntity = scene.CreateEntity(materials[i].ResolveGraph()->name);
+    sphereEntity.Add<Transform>().SetPos({(float(i % 3) - 1.0f) * 2.55f, (i < 3 ? 1.2f : -1.2f), 0});
+    sphereEntity.Add<MeshRender>(sphere, materials[i]);
+  }
+
+  const auto addLight = [&](const char* name, Vec3 rotation, Vec3 color, float intensity)
+  {
+    auto entity = scene.CreateEntity(name);
+    entity.Add<Transform>().SetRotEuler(rotation);
+    auto& light = entity.Add<Light>();
+    light.color = color;
+    light.intensity = intensity;
+  };
+  addLight("Key", {-.52f, -.50f, 0}, {1.0f, .93f, .82f}, 2.4f);
+  addLight("Fill", {.38f, .67f, 0}, {.67f, .81f, 1.0f}, .85f);
+  addLight("Rim", {-.45f, 2.1f, 0}, {.82f, .89f, 1.0f}, 1.6f);
+  return scene;
+}
+
+RenderViewFamily MakeView(std::uint32_t width, std::uint32_t height)
+{
+  const auto aspect = float(width) / float(height);
+  const Vec3 eye{0, 0, std::max(10.0f, 14.0f / aspect)};
+  return {{RenderViewData{.id = 1,
+      .view = glm::lookAtRH(eye, Vec3(0), Vec3(0, 1, 0)),
+      .projection = glm::perspectiveRH_ZO(glm::radians(31.0f), aspect, .1f, eye.z + 20.0f),
+      .cameraPosition = eye, .resolution = {width, height}}}};
+}
+
+class MaterialsExample final : public IApplicationExtended
 {
 public:
-  explicit CpuEvaluation(const MaterialModule& material)
+  void OnStartExtended() override
   {
-    Check(SLANG_SUCCEEDED(slang::createGlobalSession(global_.writeRef())), "Slang initialization failed");
-    slang::TargetDesc target;
-    target.format = SLANG_SHADER_HOST_CALLABLE;
-    slang::SessionDesc description;
-    description.targets = &target;
-    description.targetCount = 1;
-    Check(SLANG_SUCCEEDED(global_->createSession(description, session_.writeRef())), "Slang session failed");
+    auto& composer = GetComposer();
+    const auto handle = composer.CreateWindowView({
+        .title = "Lighthouse Materials | Lambert, Phong, Cook–Torrance",
+        .width = 1200, .height = 780});
+    m_window = composer.GetView<WindowView>(handle);
+    const auto size = m_window->GetWindow()->GetFramebufferSize();
+    m_resolution = {std::max(size.width, 1u), std::max(size.height, 1u)};
 
-    for (const auto& dependency : material.dependencies)
-      Load(dependency);
-    Load(material.evaluation);
-    auto* harness = Load({"evaluate_example", ExampleSource(material)});
+    auto provider = std::make_shared<SceneProvider>(*composer.GetRenderDevice());
+    provider->AddProvider<SceneMeshView>();
+    provider->AddProvider<SceneLightView>();
+    provider->SetScene(MakeScene());
+    m_view = &GetRenderer().CreateGraphOutputView();
+    m_view->SetViewFamily(MakeView(m_resolution.x, m_resolution.y));
+    m_view->SetRenderFeature<ForwardRenderFeature>(std::move(provider));
 
-    Slang::ComPtr<slang::IEntryPoint> entry;
-    Check(SLANG_SUCCEEDED(harness->findEntryPointByName("EvaluateExample", entry.writeRef())),
-          "Missing example entry point");
-    slang::IComponentType* components[] = {harness, entry.get()};
-    Slang::ComPtr<slang::IComponentType> program, executable;
-    Require(session_->createCompositeComponentType(
-        components, 2, program.writeRef(), diagnostics_.writeRef()));
-    Require(program->link(executable.writeRef(), diagnostics_.writeRef()));
-    Require(executable->getEntryPointHostCallable(0, 0, library_.writeRef(), diagnostics_.writeRef()));
-    kernel_ = reinterpret_cast<ComputeFunc>(library_->findFuncByName("EvaluateExample"));
-    Check(kernel_ != nullptr, "Missing compiled CPU evaluation function");
+    composer.AddLambdaTechnique([this](TechniqueBuildContext& context)
+    {
+      const auto& color = m_view->GetResult().outputs.at(ForwardRenderFeature::ColorOutput).front();
+      struct Pass
+      {
+        RenderGraphResource source, window;
+        UVec2 size;
+      };
+      context.graph.AddPass<Pass>("Present Forward materials",
+          [&](RenderGraph::Builder& builder, Pass& pass)
+          {
+            pass.source = builder.Read(color.image);
+            pass.window = builder.Write(m_window->GetAcquiredImageAsRGResource());
+            pass.size = {color.viewport.width, color.viewport.height};
+            builder.SetSideEffect();
+          },
+          [](const Pass& pass, FrameGraphPassResources& resources, RenderGraphExecutePassContext& execute)
+          {
+            const auto& source = resources.get<RenderGraphImage>(pass.source);
+            const auto& window = resources.get<ImportedOutputImage>(pass.window);
+            if (!window.currentImage)
+              return;
+            auto& commands = *execute.commandList;
+            TransitionImage(commands, source.handle, source.layout, ImageLayout::TransferSource, source.subresource);
+            TransitionImage(commands, window.currentImage, window.layout, ImageLayout::TransferDestination);
+            commands.BlitImage(source.handle, window.currentImage,
+                {.srcOffsets = {UVec3(0), UVec3(pass.size, 1)},
+                 .dstOffsets = {UVec3(0), UVec3(pass.size, 1)}}, ImageFilter::Nearest);
+          });
+    });
+    composer.Compile();
   }
 
-  Float4 Run(const MaterialInstance& instance) const
+  void OnUpdate(float) override
   {
-    const auto color = std::get<Float3>(instance.Get("Color"));
-    Float4 input(color, 0.0f), output{};
-    // Slang's CPU target represents StructuredBuffer and RWStructuredBuffer as
-    // pointer/count pairs. Use the installed prelude for the exact ABI.
-    struct Globals { StructuredBuffer<Float4> input; RWStructuredBuffer<Float4> output; };
-    Globals globals{{&input, 1}, {&output, 1}};
-    ComputeVaryingInput dispatch{};
-    dispatch.endGroupID = {1, 1, 1};
-    kernel_(&dispatch, nullptr, &globals);
-    return output;
+    const auto size = m_window->GetWindow()->GetFramebufferSize();
+    if (size.width == 0 || size.height == 0)
+      return;
+    if (m_resolution != UVec2(size.width, size.height))
+    {
+      m_resolution = {size.width, size.height};
+      m_view->SetViewFamily(MakeView(m_resolution.x, m_resolution.y));
+      GetComposer().GetRenderDevice()->WaitIdle();
+      GetComposer().Compile();
+    }
+    GetComposer().Render();
   }
 
 private:
-  slang::IModule* Load(const SlangSource& source)
-  {
-    const auto path = source.name + ".slang";
-    auto* module = session_->loadModuleFromSourceString(
-        source.name.c_str(), path.c_str(), source.source.c_str(), diagnostics_.writeRef());
-    if (!module)
-      Require(SLANG_FAIL);
-    return module;
-  }
-  void Require(SlangResult result) const
-  {
-    if (SLANG_FAILED(result))
-      throw std::runtime_error(diagnostics_ ?
-          static_cast<const char*>(diagnostics_->getBufferPointer()) : "Slang CPU compilation failed");
-  }
-  Slang::ComPtr<slang::IGlobalSession> global_;
-  Slang::ComPtr<slang::ISession> session_;
-  Slang::ComPtr<slang::IBlob> diagnostics_;
-  Slang::ComPtr<ISlangSharedLibrary> library_;
-  ComputeFunc kernel_{};
+  WindowView* m_window{};
+  GraphOutputView* m_view{};
+  UVec2 m_resolution{};
 };
-}
+} // namespace
 
 int main()
-try
 {
-  const std::filesystem::path assets(LIGHTHOUSE_MATERIALS_ASSETS);
-  MaterialSystem materials;
-  materials.RegisterBuiltins();
-  const auto path = assets / "Materials/Red.material.yaml";
-  Check(Lighthouse::Assets::LoadYAML(path).IsMap(), "YAML asset API failed");
-
-  auto red = materials.LoadMaterial(path);
-  auto paint = red->Instantiate({{"Color", Float3(1, 0, 0)}});
-  auto yamlPaint = materials.LoadMaterialInstance(assets / "Materials/Red.instance.yaml", red);
-  auto module = materials.Compile(*red.ResolveGraph());
-  Check(module.domain == "lighthouse.surface" && module.shadingType == "lighthouse.unlit" &&
-        module.shadingModel == "lighthouse.unlit.standard", "Wrong material contract");
-  const auto roundTrip = ParseMaterialYaml(YAML::Load(WriteMaterialYaml(*red.ResolveGraph())));
-  Check(materials.Compile(roundTrip).evaluation.source == module.evaluation.source,
-        "YAML material round-trip changed the compiled graph");
-  Check(roundTrip.shadingModel == module.shadingModel, "YAML round-trip lost the shading model");
-  auto invalidYaml = YAML::Load(WriteMaterialYaml(roundTrip));
-  invalidYaml.remove("shadingModel");
-  Reject([&] { ParseMaterialYaml(invalidYaml); }, "shadingModel");
-  invalidYaml = YAML::Load(WriteMaterialYaml(roundTrip));
-  invalidYaml["outputs"]["Color"]["value"] = 0.0f;
-  Reject([&] { ParseMaterialYaml(invalidYaml); }, "exactly one of value, parameter, or node");
-
-  const auto malformedPath = std::filesystem::temp_directory_path() /
-      ("lighthouse-invalid-yaml-" + std::to_string(
-          std::chrono::steady_clock::now().time_since_epoch().count()) + ".yaml");
-  struct RemoveFixture
-  {
-    std::filesystem::path path;
-    ~RemoveFixture() { std::error_code error; std::filesystem::remove(path, error); }
-  } removeFixture{malformedPath};
-  auto lazy = materials.LoadMaterial(malformedPath);
-  {
-    std::ofstream fixture(malformedPath);
-    fixture << "version: [";
-    Check(bool(fixture), "Failed to write malformed YAML fixture");
-  }
-  Reject([&] { lazy.ResolveGraph(); }, malformedPath.filename().string());
-  Reject([&] { lazy.ResolveGraph(); }, "line");
-
-  auto probeDependencies = module.dependencies;
-  probeDependencies.push_back(module.evaluation);
-  const auto probe = CompileSlang({"example_probe",
-      "#define LIGHTHOUSE_EXAMPLE_RASTER_CONTRACT\n" + ExampleSource(module)},
-      Lighthouse::ShaderStage::Fragment, "ProbeMaterial", probeDependencies);
-  Check(!probe.GetSPIRV().empty(), "Independent shader contract failed to link the material");
-
-  const CpuEvaluation evaluate(module);
-  Check(evaluate.Run(*paint.GetGraphInstance()) == Float4(1, 0, 0, 1), "Red material produced wrong RGBA");
-  Check(evaluate.Run(*yamlPaint.GetGraphInstance()) == Float4(1, 0, 0, 1), "YAML instance produced wrong RGBA");
-  paint.SetParameter("Color", Float3(0.25f, 0, 0));
-  Check(evaluate.Run(*paint.GetGraphInstance()) == Float4(0.25f, 0, 0, 1), "Runtime override did not reach compiled code");
-  paint.ResetParameter("Color");
-  Check(evaluate.Run(*paint.GetGraphInstance()) == Float4(1, 0, 0, 1), "Parent default was not restored");
-  Reject([&] { paint.SetParameter("Opacity", 1.0f); }, "Unknown material parameter");
-  Reject([&] { paint.SetParameter("Color", 1.0f); }, "Wrong type");
-
-  materials.LoadShaderNode(assets / "Nodes/Multiply.node.yaml");
-  Material graph{.id = "example.materials.red_cpp", .name = "Red from C++",
-      .domain = "lighthouse.surface", .shadingType = "lighthouse.unlit",
-      .shadingModel = "lighthouse.unlit.standard",
-      .parameters = {{"Color", {ValueType::Float3, Float3(1, 0, 0)}}}};
-  graph.graph.AddNode("parameter", {"lighthouse.parameter.float3", {{"Value", ParameterReference{"Color"}}}});
-  graph.graph.AddNode("constant", {"lighthouse.constant.float3", {}, {{"Value", Float3(1)}}});
-  graph.graph.AddNode("multiply", {"example.math.multiply",
-      {{"A", NodeOutput{"parameter", "Result"}}, {"B", NodeOutput{"constant", "Result"}}}});
-  graph.graph.AddNode("add", {"lighthouse.math.add.float3", {{"A", NodeOutput{"multiply", "Result"}}}});
-  graph.graph.outputs["Color"] = NodeOutput{"add", "Result"};
-  const CpuEvaluation graphEvaluation(materials.Compile(graph));
-  MaterialInstance cppPaint(std::make_shared<const Material>(graph));
-  Check(graphEvaluation.Run(cppPaint) == Float4(1, 0, 0, 1), "C++ graph produced wrong RGBA");
-  const auto graphRoundTrip = ParseMaterialYaml(YAML::Load(WriteMaterialYaml(graph)));
-  Check(materials.Compile(graphRoundTrip).evaluation.source == materials.Compile(graph).evaluation.source,
-        "Connected graph changed during YAML round-trip");
-  auto removed = graph;
-  Check(removed.graph.RemoveNode("add") && !removed.graph.outputs.contains("Color"),
-        "Removing a node left a dangling output binding");
-
-  MaterialInstance defaultPaint(std::make_shared<const Material>(removed));
-  Check(CpuEvaluation(materials.Compile(removed)).Run(defaultPaint) == Float4(1),
-        "Standard model defaults were not evaluated");
-
-  // This model exists only to test independent schemas within the same type.
-  ShadingModel alternate{.id = "example.unlit.alternate", .domain = graph.domain,
-      .shadingType = graph.shadingType, .inputType = "AlternateInputs", .function = "ShadeAlternate",
-      .inputs = {{"Tint", {ValueType::Float3}}},
-      .implementation = {"alternate_unlit",
-          "public SurfaceUnlitResult ShadeAlternate(AlternateInputs inputs) { "
-          "SurfaceUnlitResult result; result.RGBA = float4(inputs.Tint.bgr, 1.0f); return result; }"}};
-  materials.Register(alternate);
-  auto alternateGraph = graph;
-  alternateGraph.shadingModel = alternate.id;
-  Reject([&] { materials.Compile(alternateGraph); }, "Unknown material output 'Color'");
-  alternateGraph.graph.outputs.clear();
-  Reject([&] { materials.Compile(alternateGraph); }, "Tint: Missing required binding");
-  alternateGraph.graph.outputs["Tint"] = NodeOutput{"add", "Result"};
-  const auto alternateModule = materials.Compile(alternateGraph);
-  Check(alternateModule.shadingModel == alternate.id, "Compilation lost the selected model");
-  MaterialInstance alternatePaint(std::make_shared<const Material>(alternateGraph));
-  Check(CpuEvaluation(alternateModule).Run(alternatePaint) == Float4(0, 0, 1, 1),
-        "Alternate model did not evaluate its own graph output");
-
-  auto invalid = graph;
-  invalid.shadingModel.clear();
-  Reject([&] { materials.Compile(invalid); }, "A shading model is required");
-  invalid.shadingModel = "example.absent";
-  Reject([&] { materials.Compile(invalid); }, "Unknown shading model");
-  auto otherType = materials.GetShadingType(graph.shadingType);
-  otherType.id = "example.other_type";
-  materials.Register(otherType);
-  invalid = graph;
-  invalid.shadingType = otherType.id;
-  Reject([&] { materials.Compile(invalid); }, "requires shading type 'lighthouse.unlit'");
-  auto otherDomain = materials.GetDomain(graph.domain);
-  otherDomain.id = "example.other_domain";
-  materials.Register(otherDomain);
-  invalid = graph;
-  invalid.domain = otherDomain.id;
-  Reject([&] { materials.Compile(invalid); }, "requires domain 'lighthouse.surface'");
-  auto invalidModel = alternate;
-  invalidModel.id = "example.unlit.invalid";
-  invalidModel.domain = otherDomain.id;
-  Reject([&] { materials.Register(invalidModel); }, "Incompatible domain for shading model");
-  invalidModel.domain = graph.domain;
-  invalidModel.inputs.at("Tint").defaultValue = 1.0f;
-  Reject([&] { materials.Register(invalidModel); }, "Incompatible default");
-
-  invalid = graph;
-  invalid.graph.outputs["Color"] = NodeOutput{"absent", "Result"};
-  Reject([&] { materials.Compile(invalid); }, "Unknown graph node");
-  invalid.graph.outputs["Color"] = Value(1.0f);
-  Reject([&] { materials.Compile(invalid); }, "Expected float3 literal");
-  invalid = graph;
-  invalid.graph.AddNode("required", {"lighthouse.parameter.float3"});
-  Reject([&] { materials.Compile(invalid); }, "Missing required binding");
-  invalid = graph;
-  invalid.graph.AddNode("cycle", {"example.math.multiply", {{"A", NodeOutput{"cycle", "Result"}}}});
-  Reject([&] { materials.Compile(invalid); }, "Dependency cycle");
-  invalid = graph;
-  materials.Register(ShaderNode{.id = "example.invalid", .outputs = {{"Result", {ValueType::Float}}},
-                                .code = "Result = unknown_symbol;"});
-  invalid.graph.AddNode("bad_slang", {"example.invalid"});
-  Reject([&] { materials.Compile(invalid); }, "unknown_symbol");
-
-  std::cout << "Surface Unlit red evaluated to (1, 0, 0, 1).\n";
-  return 0;
-}
-catch (const std::exception& error)
-{
-  std::cerr << error.what() << '\n';
-  return 1;
+  Lighthouse::Config config{.name = "Lighthouse Materials",
+      .graphics = {.selection = Lighthouse::BackendSelection::FirstAvailable}};
+  config.AddIOBackend<Lighthouse::GLFWBackend>();
+#ifdef LIGHTHOUSE_MATERIALS_OPENGL
+  config.AddRenderBackend<Lighthouse::OpenGLBackend>();
+#endif
+#ifdef LIGHTHOUSE_MATERIALS_VULKAN
+  config.AddRenderBackend<Lighthouse::VulkanBackend>();
+#endif
+  return Lighthouse::Run<MaterialsExample>(config);
 }

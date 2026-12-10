@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ISceneView.hpp"
 #include <Lighthouse/Engine/Rendering/Graph/RenderGraph.hpp>
 #include <Lighthouse/Extended/Math/Types.hpp>
 #include <Lighthouse/Extended/Resources/Material.hpp>
@@ -7,7 +8,6 @@
 
 namespace Lighthouse
 {
-class Scene;
 using MeshPageID = std::uint64_t;
 struct MeshPageStorage;
 
@@ -17,6 +17,7 @@ struct MeshPage
   {
     Vec3 position;
     Vec2 uv;
+    Vec3 normal{0.0f};
   };
 
   struct Draw
@@ -39,11 +40,9 @@ struct MeshPage
   std::shared_ptr<const MeshPageStorage> storage;
 };
 
-class IMeshView
+class IMeshView : public ISceneView
 {
 public:
-  virtual ~IMeshView() = default;
-  virtual void SetScene(IRenderDevice& device, const Scene& scene) = 0;
   virtual std::span<const MeshPage> BuildGraph(RenderGraph& graph) = 0;
 };
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "IMeshView.hpp"
+#include "ILightView.hpp"
 #include <Lighthouse/Extended/World/Scene.hpp>
 
 namespace Lighthouse
@@ -16,7 +17,7 @@ public:
   explicit SceneProvider(IRenderDevice& device) : m_device(device) {}
 
   template <typename T, typename... Args>
-    requires std::derived_from<T, IMeshView>
+    requires (std::derived_from<T, IMeshView> || std::derived_from<T, ILightView>)
   T& AddProvider(Args&&... args)
   {
     auto provider = std::make_shared<T>(std::forward<Args>(args)...);
@@ -35,6 +36,9 @@ public:
     ++m_revision;
   }
 
+  void AddProvider(std::shared_ptr<ILightView> provider);
+  LightPage BuildLightGraph(const SceneProviderContext& context);
+
   void SetScene(Scene scene);
   std::vector<MeshPage> BuildGraph(const SceneProviderContext& context);
   std::uint64_t GetRevision() const noexcept { return m_revision; }
@@ -43,6 +47,7 @@ private:
   IRenderDevice& m_device;
   std::optional<Scene> m_scene;
   std::vector<std::shared_ptr<IMeshView>> m_providers;
+  std::shared_ptr<ILightView> m_lights;
   std::uint64_t m_revision{};
 };
 } // namespace Lighthouse
