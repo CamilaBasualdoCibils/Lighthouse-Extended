@@ -9,5 +9,6 @@ struct Material
   std::string id, name, domain, shadingType, shadingModel;
   ParameterDefinitions parameters;
   MaterialGraph graph;
+  TextureParameterDefinitions textureParameters;
 };
 }

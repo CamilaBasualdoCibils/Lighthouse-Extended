@@ -42,6 +42,13 @@ struct MaterialParameter
   Value defaultValue;
 };
 
+struct TextureParameter
+{
+  std::optional<Float4> fallback;
+};
+
+using TextureParameterDefinitions = std::map<std::string, TextureParameter, std::less<>>;
+
 struct Pin
 {
   ValueType type;

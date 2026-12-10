@@ -1,6 +1,9 @@
 #include <Lighthouse/Extended/Resources/Material.hpp>
 #include <Lighthouse/Extended/Rendering/Materials/Serialization/MaterialYaml.hpp>
 
+#include <array>
+#include <cmath>
+#include <cstring>
 #include <mutex>
 
 namespace Lighthouse
@@ -113,6 +116,49 @@ void MaterialResource::SetTexture(std::string name, TextureResource texture,
   Touch();
   textures->handles.swap(updated.handles);
   textures->coordinates.swap(updated.coordinates);
+}
+
+void MaterialResource::RemoveTexture(const std::string& name)
+{
+  CheckWritable();
+  if (!textures->handles.contains(name))
+    return;
+  Touch();
+  textures->handles.erase(name);
+  textures->coordinates.erase(name);
+}
+
+namespace
+{
+TextureHandle Fallback(Vec4 sample)
+{
+  static std::mutex mutex;
+  static std::map<std::array<float, 4>, TextureHandle> textures;
+  const std::array key{sample.x, sample.y, sample.z, sample.w};
+  const std::scoped_lock lock(mutex);
+  if (const auto entry = textures.find(key); entry != textures.end())
+    return entry->second;
+  std::vector<std::byte> pixels(sizeof(key));
+  std::memcpy(pixels.data(), key.data(), pixels.size());
+  return textures.emplace(key, TextureResource::FromData(ImageData({1, 1}, ImageFormat::RGBA32f, std::move(pixels)),
+      {.minification = SamplerFilter::Nearest, .magnification = SamplerFilter::Nearest})).first->second;
+}
+} // namespace
+
+TextureResource MaterialResource::ResolveTextureParameter(const std::string& name) const
+{
+  const auto material = ResolveGraph();
+  const auto parameter = material->textureParameters.find(name);
+  if (parameter == material->textureParameters.end())
+    throw std::invalid_argument("Unknown texture parameter '" + name + "'");
+  if (const auto assigned = GetTextures().find(name); assigned != GetTextures().end())
+    return assigned->second;
+  if (!parameter->second.fallback)
+    throw std::invalid_argument("Missing required texture parameter '" + name + "'");
+  const auto sample = *parameter->second.fallback;
+  if (!std::isfinite(sample.x) || !std::isfinite(sample.y) || !std::isfinite(sample.z) || !std::isfinite(sample.w))
+    throw std::invalid_argument("Texture fallback must contain finite values");
+  return Fallback(sample);
 }
 
 std::optional<MaterialTextureCoordinates>

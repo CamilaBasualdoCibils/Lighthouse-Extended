@@ -15,6 +15,12 @@ class MaterialSystem
 {
 public:
   void RegisterBuiltins();
+  Material CreateMaterial(std::string_view shadingModel, std::string id, std::string name = {}) const;
+  Lighthouse::MaterialHandle CreateMaterialInstance(std::string_view shadingModel,
+      ParameterValues overrides = {}) const;
+  Lighthouse::MaterialHandle CreateMaterialInstance(const Lighthouse::MaterialHandle& material,
+      ParameterValues overrides = {}) const;
+  const Lighthouse::MaterialHandle& GetDefaultMaterial(std::string_view shadingModel) const;
   void Register(ShaderNode node);
   void Register(MaterialDomain domain);
   void Register(ShadingType type);
@@ -52,5 +58,6 @@ private:
   mutable std::map<std::weak_ptr<const Material>, std::weak_ptr<const Material>, std::owner_less<>> unlitGraphs_;
   mutable std::map<std::uint64_t, UnlitInstance> unlitInstances_;
   mutable unsigned conversionsSinceCleanup_{};
+  mutable std::map<std::string, Lighthouse::MaterialHandle, std::less<>> defaultMaterials_;
 };
 }

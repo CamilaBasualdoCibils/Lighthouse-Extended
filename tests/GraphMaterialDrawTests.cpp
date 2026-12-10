@@ -167,6 +167,11 @@ void Run(std::unique_ptr<IRenderDevice> device)
   const auto tinted = pixel(18);
   Check(tinted[0] == 0 && std::abs(int(tinted[1]) - 128) <= 1 && tinted[2] == 0 && tinted[3] == 255,
         "Unlit render did not pick up the converted material's source tint");
+  const auto originalTexture = texturedMaterial.GetTexture("baseColor");
+  texturedMaterial.RemoveTexture("baseColor");
+  Check(pixel(18) == std::array{0u, 255u, 0u, 255u}, "Unlit did not use the neutral texture fallback");
+  texturedMaterial.SetTexture("baseColor", originalTexture);
+  Check(pixel(18) == tinted, "Unlit did not bind the replacement texture");
   Check(!view.NeedsRebuild(), "Changing a material parameter invalidated the pipeline");
   Check(converted == materials->GetUnlitMaterialInstance(texturedMaterial) &&
         texturedMaterial.ResolveGraph()->shadingModel == "lighthouse.cook_torrance",
@@ -214,7 +219,7 @@ outputs:
     "materials":[{"pbrMetallicRoughness":{"baseColorFactor":[0,0,1,1],
                   "metallicFactor":1,"roughnessFactor":0.7}}]
   })";
-  const auto cookTorrance = Resource::LoadScene(path).GetMaterials().at(0);
+  auto cookTorrance = Resource::LoadScene(path).GetMaterials().at(0);
 
   Mesh3D quad;
   quad.vertices = {{{-.24f, -.5f, .5f}, {0, 0, 1}, {0, 0}},
@@ -293,11 +298,48 @@ outputs:
   Check(channel(updated, 13, 1) > 40 && channel(updated, 13, 0) < 10 && !view.NeedsRebuild(),
         "Forward should update a material instance without rebuilding the graph");
 
+  const auto packedSample = [&](std::byte green, std::byte blue)
+  {
+    const auto texture = TextureResource::FromData(ImageData({1, 1}, ImageFormat::RGBA8,
+        {std::byte{0}, green, blue, std::byte{255}}));
+    cookTorrance.SetTexture("metallicTexture", texture);
+    cookTorrance.SetTexture("roughnessTexture", texture);
+    composer.Render();
+    gpu.WaitIdle();
+    return gpu.ReadImage(rendered);
+  };
+  const auto rough = packedSample(std::byte{255}, std::byte{255});
+  Check(channel(rough, 51, 2) == channel(lit, 51, 2),
+        "The red channel should not affect either packed factor");
+  const auto smooth = packedSample(std::byte{128}, std::byte{255});
+  Check(std::abs(int(channel(smooth, 51, 2)) - int(channel(rough, 51, 2))) > 5,
+        "The packed green channel did not affect roughness");
+  const auto dielectric = packedSample(std::byte{128}, std::byte{0});
+  Check(channel(dielectric, 51, 0) > channel(smooth, 51, 0) + 5 && !view.NeedsRebuild(),
+        "The packed blue channel did not affect metallic without a rebuild");
+
+  const auto normalTexture = TextureResource::FromData(ImageData({1, 1}, ImageFormat::RGBA8,
+      {std::byte{255}, std::byte{128}, std::byte{128}, std::byte{255}}));
+  cookTorrance.SetTexture("normalTexture", normalTexture);
+  composer.Render();
+  gpu.WaitIdle();
+  const auto mapped = gpu.ReadImage(rendered);
+  Check(channel(mapped, 51, 2) < channel(dielectric, 51, 2) && !view.NeedsRebuild(),
+        "A grazing normal map should reduce direct lighting without a rebuild");
+
   scene.Registry().get<Light>(light.ID()).enabled = false;
   provider->SetScene(scene);
   const auto dark = render();
   Check(channel(dark, 13, 0) == 0 && channel(dark, 32, 1) == 0 && channel(dark, 51, 2) == 0,
         "Forward materials should be dark with no enabled lights");
+  cookTorrance.SetParameter("Emissive", Vec3(1, 1, 1));
+  cookTorrance.SetTexture("emissiveTexture", TextureResource::FromData(ImageData({1, 1}, ImageFormat::RGBA8,
+      {std::byte{0}, std::byte{128}, std::byte{0}, std::byte{255}})));
+  composer.Render();
+  gpu.WaitIdle();
+  const auto emissive = gpu.ReadImage(rendered);
+  Check(channel(emissive, 51, 1) > 50 && channel(emissive, 51, 0) == 0 && !view.NeedsRebuild(),
+        "Emission must use the texture and remain visible with no enabled lights");
 }
 
 }

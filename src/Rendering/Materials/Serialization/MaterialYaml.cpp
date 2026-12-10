@@ -189,6 +189,15 @@ Material ParseMaterialYaml(const YAML::Node& root)
   if (root["parameters"])
     ForFields(root["parameters"], [&](const std::string& name, const YAML::Node& parameter)
     {
+      if (Scalar(parameter["type"]) == "texture2D")
+      {
+        Map(parameter, {"type", "fallback"});
+        TextureParameter texture;
+        if (parameter["fallback"])
+          texture.fallback = std::get<Float4>(ReadValue(parameter["fallback"], ValueType::Float4));
+        material.textureParameters.emplace(name, texture);
+        return;
+      }
       Map(parameter, {"type", "default"});
       const auto type = ReadType(parameter["type"]);
       material.parameters.emplace(name, MaterialParameter{type, ReadValue(parameter["default"], type)});
@@ -196,10 +205,12 @@ Material ParseMaterialYaml(const YAML::Node& root)
   if (root["nodes"])
     ForFields(root["nodes"], [&](const std::string& id, const YAML::Node& node)
     {
-      Map(node, {"type", "inputs", "configuration"});
+      Map(node, {"type", "inputs", "configuration", "texture"});
       GraphNode definition{.definition = Scalar(node["type"])};
       if (node["inputs"])
         definition.inputs = ReadBindings(node["inputs"]);
+      if (node["texture"])
+        definition.textureParameter = Scalar(node["texture"]);
       if (node["configuration"])
         ForFields(node["configuration"], [&](const std::string& name, const YAML::Node& value)
         { definition.configuration.emplace(name, ReadValue(value)); });
@@ -231,9 +242,17 @@ std::string WriteMaterialYaml(const Material& material)
     parameters[name]["type"] = std::string(SlangType(parameter.type));
     parameters[name]["default"] = EmitValue(parameter.defaultValue);
   }
+  for (const auto& [name, texture] : material.textureParameters)
+  {
+    parameters[name]["type"] = "texture2D";
+    if (texture.fallback)
+      parameters[name]["fallback"] = EmitValue(Value(*texture.fallback));
+  }
   for (const auto& [id, node] : material.graph.Nodes())
   {
     nodes[id]["type"] = node.definition;
+    if (node.textureParameter)
+      nodes[id]["texture"] = *node.textureParameter;
     nodes[id]["inputs"] = EmitBindings(node.inputs);
     for (const auto& [name, value] : node.configuration)
       nodes[id]["configuration"][name] = EmitValue(value);

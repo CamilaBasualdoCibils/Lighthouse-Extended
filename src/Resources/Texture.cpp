@@ -27,9 +27,17 @@ TextureResource TextureResource::FromGLTFEmbedded(std::filesystem::path path,
   return TextureResource(GLTFEmbeddedTextureResource{std::move(path), imageIndex, sampler, textureOptions, colorSpace});
 }
 
+TextureResource TextureResource::FromData(ImageData image, SamplerDesc sampler)
+{
+  image.Validate();
+  return TextureResource(MemoryTextureResource{std::make_shared<const ImageData>(std::move(image)), sampler});
+}
+
 ImageData TextureResource::Resolve() const
 {
   const auto source = GetSource();
+  if (const auto* memory = std::get_if<MemoryTextureResource>(&source))
+    return *memory->image;
   if (const auto* file = std::get_if<FileTextureResource>(&source))
   {
     auto pixels = Image::FromFile(file->file.path, file->file.options).Resolve();

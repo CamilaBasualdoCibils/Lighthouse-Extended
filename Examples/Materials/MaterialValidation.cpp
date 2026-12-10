@@ -1,5 +1,6 @@
 #include <Lighthouse/Extended/Rendering/Materials/MaterialSystem.hpp>
 #include <Lighthouse/Extended/Rendering/Materials/MaterialConversionBuilder.hpp>
+#include <Lighthouse/Extended/Rendering/Materials/MaterialBuilder.hpp>
 #include <Lighthouse/Extended/Rendering/Materials/Serialization/MaterialYaml.hpp>
 #include <Lighthouse/Extended/EmbeddedResources.hpp>
 
@@ -121,6 +122,22 @@ try
   const std::filesystem::path assets(LIGHTHOUSE_MATERIALS_ASSETS);
   MaterialSystem materials;
   materials.RegisterBuiltins();
+  const auto blank = materials.CreateMaterial("lighthouse.phong", "example.empty_phong");
+  Check(blank.graph.outputs.empty() && blank.shadingModel == "lighthouse.phong",
+        "Custom material must start with an empty graph");
+  const auto first = materials.CreateMaterialInstance("lighthouse.cook_torrance");
+  const auto second = materials.CreateMaterialInstance("lighthouse.cook_torrance", {{"Roughness", 0.25f}});
+  Check(first != second && first.ResolveGraph() == second.ResolveGraph(), "Default graph was not reused");
+  Check(first.ResolveTextureParameter("baseColor") == second.ResolveTextureParameter("metallicTexture"),
+        "Identical fallback samples should share a texture resource");
+  const auto defaultGraph = ParseMaterialYaml(YAML::Load(WriteMaterialYaml(*first.ResolveGraph())));
+  Check(defaultGraph.textureParameters.at("baseColor").fallback == Float4(1) &&
+        defaultGraph.graph.Nodes().at("albedoSample").textureParameter == "baseColor",
+        "YAML did not round-trip the texture fallback or sample node");
+  const auto compiledTextures = materials.Compile(defaultGraph).textureParameters;
+  Check(compiledTextures.size() == 5 && compiledTextures.contains("normalTexture") &&
+        compiledTextures.contains("emissiveTexture"),
+        "Default material texture parameters were lost during compilation");
   const auto path = assets / "Materials/Red.material.yaml";
   Check(Lighthouse::Assets::LoadYAML(path).IsMap(), "YAML asset API failed");
 
@@ -207,7 +224,11 @@ try
       .implementation = {"alternate_unlit",
           "public SurfaceUnlitResult ShadeAlternate(AlternateInputs inputs) { "
           "SurfaceUnlitResult result; result.RGBA = float4(inputs.Tint.bgr, 1.0f); return result; }"},
-      .convertToUnlit = [](MaterialConversionBuilder&) {}};
+      .convertToUnlit = [](MaterialConversionBuilder&) {},
+      .buildDefaultMaterial = [](MaterialBuilder& builder)
+      {
+        builder.MapOutput("Tint", builder.AddParameter("Tint", Float3(1)));
+      }};
   materials.Register(alternate);
   auto alternateGraph = graph;
   alternateGraph.shadingModel = alternate.id;

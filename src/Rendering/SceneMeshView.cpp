@@ -60,6 +60,36 @@ private:
   std::size_t stride{};
 };
 
+std::vector<Vec2> ReadUV(const GLTFAsset& asset, const PrimitiveAsset& primitive,
+                         std::uint32_t channel, std::size_t count)
+{
+  std::vector<Vec2> values(count, Vec2(0));
+  if (const auto uv = primitive.texcoords.find(channel); uv != primitive.texcoords.end())
+  {
+    const auto& accessor = asset.accesors.at(uv->second);
+    if (accessor.type != AccessorType::Vec2 || accessor.count != values.size())
+      throw std::runtime_error("Invalid glTF texture coordinates");
+    const auto read = [&]<class T>(float scale)
+    {
+      const Accessor coordinates(asset, uv->second, sizeof(T) * 2);
+      for (std::size_t i = 0; i < values.size(); ++i)
+      {
+        const auto value = coordinates.Read<std::array<T, 2>>(i);
+        values[i] = Vec2(value[0], value[1]) * scale;
+      }
+    };
+    switch (accessor.componentType)
+    {
+    case AccessorComponentType::float32: read.operator()<float>(1); break;
+    case AccessorComponentType::uint8: read.operator()<std::uint8_t>(1.f / 255); break;
+    case AccessorComponentType::uint16: read.operator()<std::uint16_t>(1.f / 65535); break;
+    default: throw std::runtime_error("Invalid glTF texture coordinate component type");
+    }
+  }
+
+  return values;
+}
+
 Mesh3D ReadMesh(const ModelHandle& handle, std::uint32_t texCoord)
 {
   const auto source = handle.GetSource();
@@ -83,28 +113,23 @@ Mesh3D ReadMesh(const ModelHandle& handle, std::uint32_t texCoord)
     mesh.vertices[i].position = {p[0], p[1], p[2]};
   }
 
-  if (const auto uv = primitive.texcoords.find(texCoord); uv != primitive.texcoords.end())
+  if (primitive.normal != UINT32_MAX)
   {
-    const auto& accessor = asset.accesors.at(uv->second);
-    if (accessor.type != AccessorType::Vec2 || accessor.count != mesh.vertices.size())
-      throw std::runtime_error("Invalid glTF texture coordinates");
-    const auto read = [&]<class T>(float scale)
+    const auto& normal = asset.accesors.at(primitive.normal);
+    if (normal.type == AccessorType::Vec3 && normal.componentType == AccessorComponentType::float32 &&
+        normal.count == mesh.vertices.size())
     {
-      const Accessor coordinates(asset, uv->second, sizeof(T) * 2);
+      const Accessor normals(asset, primitive.normal, sizeof(float) * 3);
       for (std::size_t i = 0; i < mesh.vertices.size(); ++i)
       {
-        const auto value = coordinates.Read<std::array<T, 2>>(i);
-        mesh.vertices[i].uv = Vec2(value[0], value[1]) * scale;
+        const auto value = normals.Read<std::array<float, 3>>(i);
+        mesh.vertices[i].normal = {value[0], value[1], value[2]};
       }
-    };
-    switch (accessor.componentType)
-    {
-    case AccessorComponentType::float32: read.operator()<float>(1); break;
-    case AccessorComponentType::uint8: read.operator()<std::uint8_t>(1.f / 255); break;
-    case AccessorComponentType::uint16: read.operator()<std::uint16_t>(1.f / 65535); break;
-    default: throw std::runtime_error("Invalid glTF texture coordinate component type");
     }
   }
+  const auto uv = ReadUV(asset, primitive, texCoord, mesh.vertices.size());
+  for (std::size_t i = 0; i < uv.size(); ++i)
+    mesh.vertices[i].uv = uv[i];
 
   if (primitive.indices)
   {
@@ -218,6 +243,31 @@ void SceneMeshView::SetScene(IRenderDevice& device, const Scene& scene)
         texCoord = material.baseColorTexture->texCoord;
     }
     auto mesh = ReadMesh(component.mesh, texCoord);
+    std::vector<Vec2> otherUV;
+    std::vector<Vec2> firstUV;
+    const auto materialInstance = component.material.GetGraphInstance();
+    const bool graphTextures = materialInstance && !materialInstance->GetMaterial()->textureParameters.empty();
+    if (graphTextures)
+    {
+      if (const auto source = component.mesh.GetSource(); std::holds_alternative<GLTFModel>(source))
+      {
+        const auto& gltf = std::get<GLTFModel>(source);
+        const auto& primitive = gltf.asset->primitives.at(gltf.primitive);
+        if (texCoord != 0)
+          firstUV = ReadUV(*gltf.asset, primitive, 0, mesh.vertices.size());
+        if (texCoord != 1 && primitive.texcoords.contains(1))
+          otherUV = ReadUV(*gltf.asset, primitive, 1, mesh.vertices.size());
+      }
+    }
+    std::vector<Vec4> graphUV;
+    if (graphTextures)
+    {
+      graphUV.reserve(mesh.vertices.size());
+      for (std::size_t i = 0; i < mesh.vertices.size(); ++i)
+        graphUV.emplace_back(firstUV.empty() ? mesh.vertices[i].uv : firstUV[i],
+                             texCoord == 1 ? mesh.vertices[i].uv :
+                             otherUV.empty() ? Vec2(0) : otherUV[i]);
+    }
     if (coordinates && coordinates->transform)
     {
       const auto& uv = *coordinates->transform;
@@ -247,8 +297,12 @@ void SceneMeshView::SetScene(IRenderDevice& device, const Scene& scene)
     meshRecords.emplace_back(firstIndex, indexCount, 0, 0);
     instances.emplace_back(record, record, 0, 0);
     transforms.push_back(world);
-    for (const auto& vertex : mesh.vertices)
-      vertices.push_back({vertex.position, vertex.uv, vertex.normal});
+    for (std::size_t i = 0; i < mesh.vertices.size(); ++i)
+    {
+      const auto& vertex = mesh.vertices[i];
+      vertices.push_back({vertex.position, vertex.uv, vertex.normal,
+                          graphUV.empty() ? Vec4(vertex.uv, Vec2(0)) : graphUV[i]});
+    }
     for (std::size_t i = 0; i < count; ++i)
     {
       const auto index = mesh.indices.empty() ? i : mesh.indices[i];

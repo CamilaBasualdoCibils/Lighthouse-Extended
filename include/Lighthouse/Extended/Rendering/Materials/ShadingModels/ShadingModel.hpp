@@ -8,6 +8,7 @@
 namespace Lighthouse::Extended::Materials
 {
 class MaterialConversionBuilder;
+class MaterialBuilder;
 
 struct ShadingModel
 {
@@ -17,5 +18,6 @@ struct ShadingModel
   // The implementation exports function(inputType) returning the shading type's resultType.
   SlangSource implementation;
   std::function<void(MaterialConversionBuilder&)> convertToUnlit;
+  std::function<void(MaterialBuilder&)> buildDefaultMaterial;
 };
 }

@@ -141,6 +141,17 @@ struct GraphCompiler
     try
     {
       const auto& definition = system.GetNode(node.definition);
+      if (node.definition == "lighthouse.texture.sample2d")
+      {
+        if (!node.textureParameter || !material.textureParameters.contains(*node.textureParameter) ||
+            !node.inputs.empty() || !node.configuration.empty())
+          throw std::invalid_argument("Texture sample requires one declared texture parameter");
+        evaluate += "    float4 " + current.prefix + "_Result = parameters.texture_" + *node.textureParameter + ";\n";
+        current.state = State::Done;
+        return current.prefix;
+      }
+      if (node.textureParameter)
+        throw std::invalid_argument("Only a texture sample node accepts a texture parameter");
       if (definition.outputs.empty() || definition.code.empty())
         throw std::invalid_argument("Node definition needs Slang code and an output");
       for (const auto& [name, binding] : node.inputs)
@@ -232,7 +243,7 @@ MaterialModule MaterialCompiler::Compile(const MaterialSystem& system,
     }
     MaterialModule result{.evaluation = {std::move(moduleName), {}},
                           .domain = domain.id, .shadingType = type.id, .shadingModel = model.id,
-                          .parameters = material.parameters};
+                          .parameters = material.parameters, .textureParameters = material.textureParameters};
     CheckIdentifier(domain.contextType);
     CheckIdentifier(type.resultType);
     CheckIdentifier(model.inputType);
@@ -269,6 +280,15 @@ MaterialModule MaterialCompiler::Compile(const MaterialSystem& system,
       CheckIdentifier(name);
       Literal(parameter.defaultValue, parameter.type);
       source += "    public " + std::string(SlangType(parameter.type)) + " " + name + ";\n";
+    }
+    for (const auto& [name, texture] : material.textureParameters)
+    {
+      CheckIdentifier(name);
+      if (material.parameters.contains(name) || material.parameters.contains("texture_" + name))
+        throw std::invalid_argument("Conflicting parameter name for texture '" + name + "'");
+      if (texture.fallback)
+        Literal(*texture.fallback, ValueType::Float4);
+      source += "    public float4 texture_" + name + ";\n";
     }
     source += "};\n" + compiler.helpers;
     source += "public " + type.resultType + " EvaluateMaterial(" +

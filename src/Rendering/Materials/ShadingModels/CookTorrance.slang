@@ -3,6 +3,8 @@ public SurfaceLitResult BuildCookTorrance(CookTorranceInputs inputs)
     SurfaceLitResult surface;
     surface.Parameters0 = float4(inputs.BaseColor, saturate(inputs.Metallic));
     surface.Parameters1 = float4(clamp(inputs.Roughness, 0.045, 1.0), 0.0, 0.0, 0.0);
+    surface.TangentNormal = inputs.Normal;
+    surface.Emissive = inputs.Emissive;
     return surface;
 }
 

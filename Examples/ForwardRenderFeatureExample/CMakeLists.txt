@@ -1,0 +1,11 @@
+add_executable(ForwardRenderFeatureExample main.cpp)
+target_link_libraries(ForwardRenderFeatureExample PRIVATE Lighthouse::Extended Lighthouse::GLFWBackend)
+target_compile_definitions(ForwardRenderFeatureExample PRIVATE
+    LIGHTHOUSE_FORWARD_EXAMPLE_ASSETS="${CMAKE_SOURCE_DIR}")
+foreach(backend IN ITEMS OpenGL Vulkan)
+    if(TARGET Lighthouse::${backend}Backend)
+        string(TOUPPER "${backend}" backend_upper)
+        target_link_libraries(ForwardRenderFeatureExample PRIVATE Lighthouse::${backend}Backend)
+        target_compile_definitions(ForwardRenderFeatureExample PRIVATE LIGHTHOUSE_FORWARD_EXAMPLE_${backend_upper})
+    endif()
+endforeach()

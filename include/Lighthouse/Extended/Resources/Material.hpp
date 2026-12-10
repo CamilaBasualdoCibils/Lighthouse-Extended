@@ -83,6 +83,8 @@ public:
 
   void SetTexture(std::string name, TextureResource texture,
                   std::optional<MaterialTextureCoordinates> coordinates = {});
+  void RemoveTexture(const std::string& name);
+  TextureResource ResolveTextureParameter(const std::string& name) const;
   std::optional<MaterialTextureCoordinates> GetTextureCoordinates(const std::string& name) const;
   const std::map<std::string, TextureResource>& GetTextures() const
   {

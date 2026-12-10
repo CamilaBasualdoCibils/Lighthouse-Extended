@@ -1,4 +1,5 @@
 #include <Lighthouse/Extended/Rendering/Materials/MaterialSystem.hpp>
+#include <Lighthouse/Extended/Rendering/Materials/MaterialBuilder.hpp>
 #include <Lighthouse/Extended/Rendering/Materials/MaterialConversionBuilder.hpp>
 
 #include <Lighthouse/Extended/Rendering/Materials/Compiler/MaterialCompiler.hpp>
@@ -63,6 +64,8 @@ void MaterialSystem::Register(ShadingModel model)
   for (const auto& [name, pin] : model.inputs)
     if (pin.defaultValue && TypeOf(*pin.defaultValue) != pin.type)
       throw std::invalid_argument("Incompatible default for shading model '" + model.id + "' input '" + name + "'");
+  if (!model.buildDefaultMaterial)
+    throw std::invalid_argument("Shading model '" + model.id + "' requires BuildDefaultMaterial");
   RegisterDefinition(models_, std::move(model));
 }
 
@@ -155,6 +158,38 @@ Lighthouse::MaterialHandle MaterialSystem::GetUnlitMaterialInstance(
       std::move(derivedGraph), ParameterValues{}, source->GetId(), source->GetName(), source));
   unlitInstances_.insert_or_assign(id, UnlitInstance{graph, derived.state});
   return Lighthouse::MaterialResource::ReuseDerived(material, std::move(derived.state));
+}
+
+Material MaterialSystem::CreateMaterial(std::string_view shadingModel, std::string id, std::string name) const
+{
+  const auto& model = GetShadingModel(shadingModel);
+  if (id.empty())
+    throw std::invalid_argument("Material ID cannot be empty");
+  return {.id = std::move(id), .name = std::move(name), .domain = model.domain,
+          .shadingType = model.shadingType, .shadingModel = model.id};
+}
+
+const Lighthouse::MaterialHandle& MaterialSystem::GetDefaultMaterial(std::string_view shadingModel) const
+{
+  if (const auto cached = defaultMaterials_.find(shadingModel); cached != defaultMaterials_.end())
+    return cached->second;
+  const auto& model = GetShadingModel(shadingModel);
+  MaterialBuilder builder(CreateMaterial(shadingModel, model.id + ".default", model.id));
+  model.buildDefaultMaterial(builder);
+  return defaultMaterials_.emplace(model.id, Lighthouse::MaterialResource::FromGraph(std::move(builder).Build()))
+      .first->second;
+}
+
+Lighthouse::MaterialHandle MaterialSystem::CreateMaterialInstance(
+    std::string_view shadingModel, ParameterValues overrides) const
+{
+  return CreateMaterialInstance(GetDefaultMaterial(shadingModel), std::move(overrides));
+}
+
+Lighthouse::MaterialHandle MaterialSystem::CreateMaterialInstance(
+    const Lighthouse::MaterialHandle& material, ParameterValues overrides) const
+{
+  return material.Instantiate(std::move(overrides));
 }
 
 MaterialModule MaterialSystem::Compile(const Material& material) const

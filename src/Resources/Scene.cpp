@@ -1,6 +1,8 @@
 #include <Lighthouse/Extended/Resources/Scene.hpp>
 #include "SceneMaterialImport.hpp"
 #include <Lighthouse/Extended/World/Entity/Camera.hpp>
+#include <Lighthouse/Extended/World/Entity/Light.hpp>
+#include <spdlog/spdlog.h>
 #include <Lighthouse/Extended/World/Entity/MeshRender.hpp>
 #include <Lighthouse/Extended/World/Entity/Transform.hpp>
 #include <optional>
@@ -206,6 +208,27 @@ Scene SceneResource::GetScene(std::size_t index) const
       transform.SetParent(*item.parent);
     if (node.camera)
       entity.Add<Camera>(asset->cameras.at(*node.camera));
+    if (node.light)
+    {
+      if (*node.light >= asset->lights.size())
+        spdlog::warn("glTF node '{}' references a missing light", node.name);
+      else
+      {
+        const auto& light = asset->lights[*node.light];
+        std::optional<LightType> type;
+        switch (light.type)
+        {
+        case LightAsset::Type::Directional: type = LightType::Directional; break;
+        case LightAsset::Type::Point: type = LightType::Point; break;
+        case LightAsset::Type::Spot: type = LightType::Spot; break;
+        case LightAsset::Type::Unsupported: break;
+        }
+        if (type)
+          entity.Add<Light>(Light{.type = *type, .color = light.color, .intensity = light.intensity,
+              .range = light.range.value_or(std::numeric_limits<float>::infinity()),
+              .innerAngle = glm::degrees(light.innerConeAngle), .outerAngle = glm::degrees(light.outerConeAngle)});
+      }
+    }
     if (node.skin)
       throw std::invalid_argument(
           "Skinned glTF scenes are not supported by the asset loader");

@@ -102,10 +102,10 @@ A custom importer can pass the texture and coordinates to
 `MaterialResource::SetTexture` when constructing its instance.
 
 The default importer creates Cook–Torrance instances from the available base
-color, metallic, and roughness factors. It retains the base-color texture,
-its UV settings, and the opacity factor for Unlit conversion. It warns about
-fields the Cook–Torrance pass does not use, including textures, opacity,
-alpha masking, and emissive settings. Required glTF extensions outside the
+color, metallic, and roughness factors. Its default graph samples base color and the packed metallic–roughness texture
+and applies the imported factors. Metallic reads blue and roughness reads green.
+Unlit conversion retains the albedo and opacity graph. The importer warns about
+unsupported fields such as alpha masking, normal maps, and emissive settings. Required glTF extensions outside the
 parser's supported set remain load errors.
 
 Each Surface shading model registers its own Unlit conversion. The Unlit
@@ -155,8 +155,8 @@ outputs:
 A Surface Lit model exports `EvaluateLight` to evaluate its material result
 for one normal, view direction, and light direction. Forward supplies those
 directions through its own shader and handles light intensity and attenuation.
-The feature draws Surface Lit graph materials. Texture sampling, transparency,
-and shadows are outside this pass. Call
+The feature draws Surface Lit graph materials. Transparency and shadows are
+outside this pass. Call
 `SceneProvider::SetScene` when changing the light snapshot.
 
 Run `LighthouseExtendedMaterialsExample` to open the Forward sphere scene.
@@ -187,3 +187,31 @@ the direct resolver accepts an explicit color space. Scene material bindings
 already select the color space for their slot. If the base resolution changes,
 mipmaps are regenerated from the resized image unless the resource requests
 `MipPolicy::None`.
+
+## Default materials and texture fallbacks
+
+```cpp
+auto material = materials.CreateMaterial("lighthouse.phong", "example.custom");
+auto instance = materials.CreateMaterialInstance("lighthouse.cook_torrance");
+instance.SetTexture("baseColor", Lighthouse::Resource::LoadTexture("paint.png"));
+instance.RemoveTexture("baseColor");
+```
+
+Each shading model supplies a cached default graph. Custom graphs can declare
+a `texture2D` parameter with a numeric RGBA fallback and read it through an
+explicit `lighthouse.texture.sample2d` node.
+
+```yaml
+parameters:
+  baseColor:
+    type: texture2D
+    fallback: [1.0, 1.0, 1.0, 1.0]
+nodes:
+  albedo:
+    type: lighthouse.texture.sample2d
+    texture: baseColor
+```
+
+A sample node produces a `float4` result. Texture assignment updates the
+descriptor while preserving the compiled graph. Graph texture bindings use
+UV sets 0 and 1, including each binding's scale, rotation, and offset.

@@ -21,12 +21,19 @@ struct GLTFEmbeddedTextureResource
   std::optional<TextureColorSpace> colorSpace;
 };
 
-using TextureSource = std::variant<FileTextureResource, GLTFEmbeddedTextureResource>;
+struct MemoryTextureResource
+{
+  std::shared_ptr<const ImageData> image;
+  SamplerDesc sampler;
+};
+
+using TextureSource = std::variant<FileTextureResource, GLTFEmbeddedTextureResource, MemoryTextureResource>;
 
 class TextureResource : public ResourceDetail::Handle<TextureSource>
 {
 public:
   TextureResource() = default;
+  static TextureResource FromData(ImageData image, SamplerDesc sampler = {});
 
   static TextureResource FromFile(std::filesystem::path path,
                                   SamplerDesc sampler = {},

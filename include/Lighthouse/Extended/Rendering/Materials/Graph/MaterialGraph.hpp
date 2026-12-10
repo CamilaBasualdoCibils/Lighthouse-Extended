@@ -14,6 +14,7 @@ struct GraphNode
   std::string definition;
   Bindings inputs;
   ParameterValues configuration;
+  std::optional<std::string> textureParameter;
 };
 
 class MaterialGraph

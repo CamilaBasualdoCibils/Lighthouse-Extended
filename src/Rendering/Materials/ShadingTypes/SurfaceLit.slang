@@ -4,6 +4,8 @@ public struct SurfaceLitResult
 {
     public float4 Parameters0;
     public float4 Parameters1;
+    public float3 TangentNormal;
+    public float3 Emissive;
 }
 
 public static const float LitPi = 3.14159265358979323846;

@@ -1,4 +1,7 @@
 add_subdirectory(Materials)
+if(TARGET Lighthouse::GLFWBackend)
+    add_subdirectory(ForwardRenderFeatureExample)
+endif()
 
 add_executable(LighthouseGLTFLoadExample GLTFLoad/main.cpp)
 target_link_libraries(LighthouseGLTFLoadExample PRIVATE Lighthouse::Extended)

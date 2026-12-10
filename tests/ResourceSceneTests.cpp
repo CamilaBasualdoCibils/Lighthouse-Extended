@@ -1,4 +1,6 @@
 #include <Lighthouse/Extended/Resources/Resource.hpp>
+#include <Lighthouse/Extended/World/Entity/Light.hpp>
+#include <cmath>
 #include <array>
 #include <chrono>
 #include <fstream>
@@ -297,12 +299,16 @@ TEST_F(ResourceSceneTest, CustomImporterReceivesGLBMetadataAndSharesReturnedHand
     return Resource::LoadScene(path);
   }();
   const auto log = warnings.str();
-  for (const auto* field : {"baseColorFactor.a", "alphaMode (MASK)", "alphaCutoff",
-                            "doubleSided", "baseColor texture", "normal texture", "emissiveFactor",
+  for (const auto* field : {"alphaMode (MASK)", "alphaCutoff",
+                            "doubleSided", "occlusion texture",
                             "KHR_materials_pbrSpecularGlossiness", "VENDOR_values"})
     EXPECT_NE(log.find(field), std::string::npos) << log;
   EXPECT_EQ(log.find("metallicFactor"), std::string::npos) << log;
   EXPECT_EQ(log.find("roughnessFactor"), std::string::npos) << log;
+  EXPECT_EQ(log.find("baseColor texture"), std::string::npos) << log;
+  EXPECT_EQ(log.find("metallicRoughness texture"), std::string::npos) << log;
+  for (const auto* field : {"normalScale", "normal texture", "emissiveFactor", "emissive texture"})
+    EXPECT_EQ(log.find(field), std::string::npos) << log;
   ASSERT_EQ(fallback.GetMaterials().size(), 3u);
   const auto lit = fallback.GetMaterials()[0];
   const auto specular = fallback.GetMaterials()[1];
@@ -312,6 +318,15 @@ TEST_F(ResourceSceneTest, CustomImporterReceivesGLBMetadataAndSharesReturnedHand
   EXPECT_EQ(std::get<Vec3>(specular.GetGraphInstance()->Get("BaseColor")), Vec3(0, .5f, 0));
   EXPECT_EQ(std::get<float>(metalInstance->Get("Metallic")), .75f);
   EXPECT_EQ(std::get<float>(metalInstance->Get("Roughness")), .5f);
+  EXPECT_EQ(std::get<float>(metalInstance->Get("MetallicChannel")), 2.0f);
+  EXPECT_EQ(std::get<float>(metalInstance->Get("RoughnessChannel")), 1.0f);
+  EXPECT_EQ(fallback.GetMaterials()[2].GetTexture("metallicTexture"), fallback.GetTextures()[0]);
+  EXPECT_EQ(fallback.GetMaterials()[2].GetTexture("roughnessTexture"), fallback.GetTextures()[0]);
+  EXPECT_EQ(std::get<float>(metalInstance->Get("NormalScale")), .5f);
+  EXPECT_EQ(std::get<Vec3>(metalInstance->Get("Emissive")), Vec3(0, 0, 1));
+  EXPECT_TRUE(fallback.GetMaterials()[2].GetTexture("normalTexture"));
+  EXPECT_TRUE(fallback.GetMaterials()[2].GetTexture("emissiveTexture"));
+  EXPECT_EQ(lit.ResolveGraph(), specular.ResolveGraph());
   EXPECT_EQ(std::get<float>(lit.GetGraphInstance()->Get("Opacity")), .8f);
   EXPECT_EQ(lit.GetTexture("baseColor"), fallback.GetTextures()[0]);
   const auto litUV = lit.GetTextureCoordinates("baseColor");
@@ -509,4 +524,53 @@ TEST_F(ResourceSceneTest, ForwardsTextureResolutionOptionsAndSeparatesColorUses)
   EXPECT_FALSE(resized.generateMipmaps);
   const auto embedded = Resource::LoadEmbeddedTexture(scenePath, 1, {}, TextureLoadOptions{.minResolution = 8});
   EXPECT_EQ(embedded.Resolve().GetResolution(), UVec2(8, 4));
+}
+
+TEST_F(ResourceSceneTest, ImportsPunctualLightsOnTheirSceneNodes)
+{
+  const auto path = directory / "lights.gltf";
+  std::ofstream(path) << R"({
+    "asset":{"version":"2.0"},
+    "extensionsUsed":["KHR_lights_punctual","EXT_lights_area"],
+    "extensionsRequired":["KHR_lights_punctual"],
+    "extensions":{"KHR_lights_punctual":{"lights":[
+      {"type":"directional","intensity":2},
+      {"type":"point","color":[1,0.5,0.25],"intensity":4},
+      {"type":"spot","range":12,"spot":{"innerConeAngle":0.2,"outerConeAngle":0.4}}
+    ]}},
+    "nodes":[
+      {"translation":[1,2,3],"children":[1,2],"extensions":{"KHR_lights_punctual":{"light":0}}},
+      {"extensions":{"KHR_lights_punctual":{"light":1}}},
+      {"extensions":{"KHR_lights_punctual":{"light":2}}}
+    ],
+    "scenes":[{"nodes":[0]}]
+  })";
+  const auto scene = Scene::LoadScene(path);
+  const auto view = scene.Registry().view<Light, Transform>();
+  unsigned count = 0;
+  for (const auto entity : view)
+  {
+    ++count;
+    const auto& light = view.get<Light>(entity);
+    const auto& transform = view.get<Transform>(entity);
+    switch (light.type)
+    {
+    case LightType::Directional:
+      EXPECT_EQ(light.intensity, 2.0f);
+      EXPECT_EQ(transform.GetPos(), Vec3(1, 2, 3));
+      break;
+    case LightType::Point:
+      EXPECT_TRUE(std::isinf(light.range));
+      EXPECT_EQ(light.color, Vec3(1, .5f, .25f));
+      EXPECT_TRUE(transform.HasParent());
+      break;
+    case LightType::Spot:
+      EXPECT_EQ(light.range, 12.0f);
+      EXPECT_NEAR(light.innerAngle, glm::degrees(.2f), .0001f);
+      EXPECT_NEAR(light.outerAngle, glm::degrees(.4f), .0001f);
+      EXPECT_TRUE(transform.HasParent());
+      break;
+    }
+  }
+  EXPECT_EQ(count, 3u);
 }

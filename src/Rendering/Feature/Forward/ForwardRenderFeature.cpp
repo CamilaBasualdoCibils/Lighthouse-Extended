@@ -1,6 +1,7 @@
 #include <Lighthouse/Extended/Rendering/Feature/Forward/ForwardRenderFeature.hpp>
 
 #include <Lighthouse/Extended/EmbeddedResources.hpp>
+#include "../../MaterialTextureBindings.hpp"
 #include <Lighthouse/Extended/Rendering/Shaders/SlangCompiler.hpp>
 
 #include <algorithm>
@@ -65,7 +66,7 @@ struct Pipeline
 class ForwardDraw
 {
 public:
-  explicit ForwardDraw(IRenderDevice& device) : m_device(device) {}
+  explicit ForwardDraw(IRenderDevice& device) : m_device(device), m_textures(device) {}
   ~ForwardDraw()
   {
     for (auto& camera : m_cameras)
@@ -91,6 +92,7 @@ public:
       for (const auto& draw : page.draws)
       {
         auto& object = m_objects.emplace_back();
+        object.material = draw.material;
         object.instance = draw.material.GetGraphInstance();
         if (!object.instance || object.instance->GetMaterial()->shadingType != "lighthouse.lit")
           continue;
@@ -112,9 +114,11 @@ public:
         if (!object.pipeline)
           continue;
         auto& draw = camera.draws[i];
-        const auto values = PackParameters(*object.instance);
+        auto values = PackParameters(*object.instance);
+        MaterialTextureBindings::AppendCoordinates(values, object.material);
         draw.parameters = CreateUniform(values.size() * sizeof(Vec4));
         draw.set = m_device.CreateDescriptorSet({object.pipeline->setLayout});
+        m_textures.Bind(draw.set, object.material);
       }
     }
   }
@@ -145,7 +149,9 @@ public:
         const auto& draw = page.draws[i];
         if (binding.revision != draw.material.GetRevision())
         {
-          const auto values = PackParameters(*object.instance);
+          auto values = PackParameters(*object.instance);
+          MaterialTextureBindings::AppendCoordinates(values, object.material);
+          m_textures.Bind(binding.set, object.material);
           Write(binding.parameters, std::as_bytes(std::span(values)));
           binding.revision = draw.material.GetRevision();
         }
@@ -202,16 +208,33 @@ private:
         "#define LIGHTHOUSE_FORWARD_FRAGMENT\n#define LIGHTHOUSE_FORWARD_LIGHT_COUNT " +
         std::to_string(lightCount) + "\n#define LIGHTHOUSE_FORWARD_LIGHT_REGISTERS " +
         std::to_string(4 * lightCount) + "\n"
+        + MaterialTextureBindings::Samplers(module.textureParameters) +
         "struct ForwardParameters { float4 values[" +
-        std::to_string(std::max<std::size_t>(1, module.parameters.size())) +
+        std::to_string(std::max<std::size_t>(1, module.parameters.size()) + 2 * module.textureParameters.size()) +
         "]; };\n[[vk::binding(3, 0)]] ConstantBuffer<ForwardParameters> parameters;\n"
-        "MaterialParameters LoadParameters() { MaterialParameters value;\n";
+        "MaterialParameters LoadParameters(float4 textureUV) { MaterialParameters value;\n";
     constexpr std::string_view swizzles[] = {".x", ".xy", ".xyz", ""};
     std::size_t slot = 0;
     for (const auto& [name, parameter] : module.parameters)
       source += "value." + name + " = parameters.values[" + std::to_string(slot++) + "]" +
           std::string(swizzles[static_cast<std::size_t>(parameter.type)]) + ";\n";
+    source += MaterialTextureBindings::LoadSamples(module.textureParameters, std::max<std::size_t>(1, slot));
     source += "return value; }\n";
+    source += "float2 NormalCoordinates(float4 textureUV) {\n";
+    slot = std::max<std::size_t>(1, slot);
+    for (const auto& [name, parameter] : module.textureParameters)
+    {
+      if (name == "normalTexture")
+      {
+        source += "float4 row = parameters.values[" + std::to_string(slot) + "];\n"
+            "float4 col = parameters.values[" + std::to_string(slot + 1) + "];\n"
+            "return TransformMaterialUV(textureUV, row, col); }\n";
+        break;
+      }
+      slot += 2;
+    }
+    if (!module.textureParameters.contains("normalTexture"))
+      source += "return textureUV.xy; }\n";
     source += shader;
     module.dependencies.push_back(std::move(module.evaluation));
 
@@ -226,13 +249,15 @@ private:
     if (lightCount)
       bindings.bindings.push_back({
           .binding = 4, .type = DescriptorType::UniformBuffer, .stages = ShaderStageFlags::Fragment});
+    MaterialTextureBindings::DeclareLayout(bindings, module.textureParameters);
     pipeline->setLayout = m_device.CreateDescriptorSetLayout(bindings);
     pipeline->layout = m_device.CreatePipelineLayout({.sets = {pipeline->setLayout}, .drawIndex = true});
     pipeline->handle = m_device.CreatePipeline({.vertexShader = m_vertex, .fragmentShader = pipeline->fragment,
         .vertexLayout = {.bindings = {{.stride = sizeof(MeshPage::Vertex)}}, .attributes = {
             {.location = 0, .format = VertexFormat::Float3, .offset = offsetof(MeshPage::Vertex, position)},
             {.location = 1, .format = VertexFormat::Float2, .offset = offsetof(MeshPage::Vertex, uv)},
-            {.location = 2, .format = VertexFormat::Float3, .offset = offsetof(MeshPage::Vertex, normal)}}},
+            {.location = 2, .format = VertexFormat::Float3, .offset = offsetof(MeshPage::Vertex, normal)},
+            {.location = 3, .format = VertexFormat::Float4, .offset = offsetof(MeshPage::Vertex, textureUV)}}},
         .topology = PrimitiveTopology::TriangleList, .colorFormats = {colorFormat}, .depthFormat = depthFormat,
         .layout = pipeline->layout, .depthStencil = {.depthTest = true, .depthWrite = true}});
     if (!pipeline->handle)
@@ -242,6 +267,7 @@ private:
 
   struct Object
   {
+    MaterialHandle material;
     std::shared_ptr<const Graph::MaterialInstance> instance;
     const Pipeline* pipeline{};
   };
@@ -258,6 +284,7 @@ private:
   };
 
   IRenderDevice& m_device;
+  MaterialTextureBindings m_textures;
   ShaderModuleHandle m_vertex{};
   std::vector<Object> m_objects;
   std::vector<Camera> m_cameras;

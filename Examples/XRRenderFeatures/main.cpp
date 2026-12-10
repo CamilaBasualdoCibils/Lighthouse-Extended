@@ -13,6 +13,8 @@
 #include <Lighthouse/Extended/Core/ApplicationExtended.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Scene/SceneProvider.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Unlit/UnlitRenderFeature.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Forward/ForwardRenderFeature.hpp>
+#include <Lighthouse/Extended/World/Entity/Light.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Wireframe/WireframeRenderFeature.hpp>
 #include <Lighthouse/Extended/Rendering/Renderer.hpp>
 #include <Lighthouse/Extended/Resources/Resource.hpp>
@@ -136,7 +138,7 @@ public:
 
   RenderGraphResource Composite(RenderGraph& graph, std::size_t eye,
                                 const RenderOutputTarget& background,
-                                RenderGraphResource overlay)
+                                RenderGraphResource overlay, std::uint32_t card)
   {
     struct Pass
     {
@@ -144,14 +146,14 @@ public:
     };
     return graph
         .AddPass<Pass>(
-            "Show wireframe through left card",
+            card == 0 ? "Show wireframe through left card" : "Show Forward through middle card",
             [&](RenderGraph::Builder& builder, Pass& data)
             {
               data.color = builder.Write(background.image);
               data.source = builder.Read(overlay);
               data.mask = builder.Read(stencil.at(eye));
             },
-            [this, draw = gpu, eye, size = background.viewport](
+            [this, draw = gpu, eye, card, size = background.viewport](
                 const Pass& data, FrameGraphPassResources& resources,
                 RenderGraphExecutePassContext& execute)
             {
@@ -164,7 +166,7 @@ public:
               const DescriptorWrite texture{
                   .binding = 1,
                   .resource = DescriptorImageInfo{source, draw->sampler}};
-              const auto set = draw->eyes[eye].compositeSet;
+              const auto set = draw->eyes[eye].compositeSets.at(card);
               draw->device.UpdateDescriptorSet(set, std::span(&texture, 1));
               auto& cmd = *execute.commandList;
               const std::array barriers{
@@ -193,8 +195,8 @@ public:
                    .stencilAttachment = mask});
               cmd.BindPipeline(draw->compositePipeline);
               cmd.BindDescriptorSet(0, set);
-              cmd.SetDrawIndex(0);
-              cmd.SetStencilReference(1);
+              cmd.SetDrawIndex(card);
+              cmd.SetStencilReference(card + 1);
               cmd.Draw(PrimitiveTopology::TriangleList, 6, 0);
               cmd.EndRendering();
             })
@@ -263,7 +265,8 @@ private:
     struct Eye
     {
       BufferHandle matrices;
-      DescriptorSetHandle maskSet, compositeSet;
+      DescriptorSetHandle maskSet;
+      std::array<DescriptorSetHandle, 2> compositeSets{};
 #ifdef LIGHTHOUSE_IMGUI
       DescriptorSetHandle timingSet{};
 #endif
@@ -276,8 +279,8 @@ private:
       {
         if (eye.maskSet)
           device.DestroyDescriptorSet(eye.maskSet);
-        if (eye.compositeSet)
-          device.DestroyDescriptorSet(eye.compositeSet);
+        for (const auto set : eye.compositeSets)
+          if (set) device.DestroyDescriptorSet(set);
 #ifdef LIGHTHOUSE_IMGUI
         if (eye.timingSet)
           device.DestroyDescriptorSet(eye.timingSet);
@@ -390,12 +393,14 @@ private:
              .memory = {.requiredAccess =
                             MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
         eye.maskSet = device.CreateDescriptorSet({maskSetLayout});
-        eye.compositeSet = device.CreateDescriptorSet({compositeSetLayout});
         const DescriptorWrite matricesWrite{
             .resource = DescriptorBufferInfo{eye.matrices}};
         device.UpdateDescriptorSet(eye.maskSet, std::span(&matricesWrite, 1));
-        device.UpdateDescriptorSet(eye.compositeSet,
-                                   std::span(&matricesWrite, 1));
+        for (auto& set : eye.compositeSets)
+        {
+          set = device.CreateDescriptorSet({compositeSetLayout});
+          device.UpdateDescriptorSet(set, std::span(&matricesWrite, 1));
+        }
 #ifdef LIGHTHOUSE_IMGUI
         if (showTiming)
         {
@@ -825,7 +830,7 @@ class XRRenderFeatures final : public IApplicationExtended
 
      auto scene =
         Resource::LoadScene(
-            "/home/camila/Downloads/main_sponza/NewSponza_Main_glTF_003.gltf",
+            "/home/camila/Downloads/sponza/main_sponza/NewSponza_Main_glTF_003.gltf",
             SceneLoadOptions{.textureOptions = TextureLoadOptions{.maxResolution = 512}})
             .GetDefaultScene(); 
 
@@ -842,7 +847,20 @@ class XRRenderFeatures final : public IApplicationExtended
         transform.SetParent(origin.ID());
     }
 
+    const auto lights = scene.Registry().view<Light>();
+    if (std::none_of(lights.begin(), lights.end(), [&](auto entity)
+        { const auto& light = lights.get<Light>(entity); return light.enabled && light.intensity > 0; }))
+    {
+      auto key = scene.CreateEntity("Forward card key light");
+      key.Add<Transform>().SetRotEuler({-.65f, -.45f, 0});
+      key.Add<Light>().intensity = 3.0f;
+      auto fill = scene.CreateEntity("Forward card fill light");
+      fill.Add<Transform>().SetRotEuler({-.4f, 2.35f, 0});
+      fill.Add<Light>().intensity = 0.8f;
+    }
+
     auto& wireframe = GetRenderer().CreateGraphOutputView();
+    auto& forward = GetRenderer().CreateGraphOutputView();
     auto& unlit = GetRenderer().CreateGraphOutputView();
     auto& device = *composer.GetRenderDevice();
     auto unlitProvider = std::make_shared<SceneProvider>(device);
@@ -850,6 +868,9 @@ class XRRenderFeatures final : public IApplicationExtended
     auto courtyardMeshes = std::make_shared<SceneMeshView>(true);
     wireProvider->AddProvider(courtyardMeshes);
     unlitProvider->AddProvider(courtyardMeshes);
+    auto forwardProvider = std::make_shared<SceneProvider>(device);
+    forwardProvider->AddProvider(courtyardMeshes);
+    auto& forwardLights = forwardProvider->AddProvider<SceneLightView>();
     const auto input = GetInputSystem().CreateActionSet("Controller panels");
     CreateInteractionEntities();
     for (std::size_t i = 0; i < hands.size(); ++i)
@@ -871,10 +892,12 @@ class XRRenderFeatures final : public IApplicationExtended
     }
     input->SetEnabled(true);
     courtyardMeshes->SetScene(device, scene);
+    forwardLights.SetScene(device, scene);
     interactionMeshes = &unlitProvider->AddProvider<TrackedObjectsView>();
     interactionMeshes->SetScene(device, objects);
     wireframe.SetRenderFeature<WireframeRenderFeature>(std::move(wireProvider));
     unlit.SetRenderFeature<UnlitRenderFeature>(std::move(unlitProvider));
+    forward.SetRenderFeature<ForwardRenderFeature>(std::move(forwardProvider));
 
     wireframe.SetViewFamily(
         [this, xr]
@@ -921,6 +944,7 @@ class XRRenderFeatures final : public IApplicationExtended
           return frameViews;
         });
     unlit.SetViewFamily([this] { return frameViews; });
+    forward.SetViewFamily([this] { return frameViews; });
     const std::optional<Mat4>* wrist = nullptr;
 #ifdef LIGHTHOUSE_IMGUI
     ImGuiRenderTargetView* timing = nullptr;
@@ -938,7 +962,7 @@ class XRRenderFeatures final : public IApplicationExtended
             *xr, frameViews, cardTransforms, wrist));
 
     composer.AddLambdaTechnique(
-        [xr, window, masks, &wireframe, &unlit
+        [xr, window, masks, &wireframe, &unlit, &forward
 #ifdef LIGHTHOUSE_IMGUI
          ,
          timing
@@ -949,10 +973,13 @@ class XRRenderFeatures final : public IApplicationExtended
               unlit.GetResult().outputs.at(UnlitRenderFeature::ColorOutput);
           const auto& wireColors = wireframe.GetResult().outputs.at(
               WireframeRenderFeature::ColorOutput);
+          const auto& forwardColors = forward.GetResult().outputs.at(ForwardRenderFeature::ColorOutput);
           for (std::size_t i = 0; i < colors.size(); ++i)
           {
             colors[i].image = masks->Composite(context.graph, i, colors[i],
-                                               wireColors[i].image);
+                                               wireColors[i].image, 0);
+            colors[i].image = masks->Composite(context.graph, i, colors[i],
+                                               forwardColors[i].image, 1);
 #ifdef LIGHTHOUSE_IMGUI
             if (timing)
               colors[i].image = masks->CompositeTiming(

@@ -18,6 +18,7 @@ struct MeshPage
     Vec3 position;
     Vec2 uv;
     Vec3 normal{0.0f};
+    Vec4 textureUV{0.0f};
   };
 
   struct Draw

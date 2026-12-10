@@ -1,5 +1,6 @@
 #include <Lighthouse/Extended/Rendering/Feature/Unlit/UnlitRenderFeature.hpp>
 #include <Lighthouse/Extended/EmbeddedResources.hpp>
+#include "MaterialTextureBindings.hpp"
 #include <Lighthouse/Extended/Rendering/Shaders/SlangCompiler.hpp>
 #include <Lighthouse/Engine/Rendering/RenderMesh.hpp>
 
@@ -90,7 +91,7 @@ struct SceneDraw
   };
   using TextureImages = std::map<std::uint64_t, RenderGraphResource>;
 
-  explicit SceneDraw(IRenderDevice& renderDevice) : device(renderDevice) {}
+  explicit SceneDraw(IRenderDevice& renderDevice) : device(renderDevice), graphTextures(renderDevice) {}
   ~SceneDraw()
   {
     for (const auto& camera : cameras)
@@ -115,7 +116,7 @@ struct SceneDraw
   }
 
   std::unique_ptr<ScenePipeline> CreatePipeline(const Shader& shader, std::uint32_t parameterBinding,
-                                                bool textured = false)
+                                                bool textured = false, const Graph::TextureParameterDefinitions& textures = {})
   {
     auto result = std::make_unique<ScenePipeline>(device);
     result->fragment = device.CreateShaderModule(shader);
@@ -128,6 +129,7 @@ struct SceneDraw
     if (textured)
       bindings.bindings.push_back({.binding = textureBinding, .type = DescriptorType::CombinedImageSampler,
                                    .stages = ShaderStageFlags::Fragment});
+    MaterialTextureBindings::DeclareLayout(bindings, textures);
     result->setLayout = device.CreateDescriptorSetLayout(bindings);
     result->layout = device.CreatePipelineLayout({.sets = {result->setLayout}, .drawIndex = true});
     result->pipeline = device.CreatePipeline({
@@ -138,7 +140,8 @@ struct SceneDraw
             .attributes = {{.location = 0, .format = VertexFormat::Float3,
                             .offset = offsetof(MeshPage::Vertex, position)},
                            {.location = 1, .format = VertexFormat::Float2,
-                            .offset = offsetof(MeshPage::Vertex, uv)}}},
+                            .offset = offsetof(MeshPage::Vertex, uv)},
+                           {.location = 2, .format = VertexFormat::Float4, .offset = offsetof(MeshPage::Vertex, textureUV)}}},
         .topology = PrimitiveTopology::TriangleList,
         .colorFormats = {colorFormat},
         .depthFormat = depthFormat,
@@ -163,16 +166,17 @@ struct SceneDraw
     // One float4 register per exposed value makes packing identical on both
     // backends. This layout is private to the Unlit pass.
     std::string source = "import lighthouse_surface;\nimport " + module.evaluation.name +
-        ";\n#define LIGHTHOUSE_GRAPH_FRAGMENT\n"
+        ";\n#define LIGHTHOUSE_GRAPH_FRAGMENT\n" + MaterialTextureBindings::Samplers(module.textureParameters) +
         "struct UnlitParameters { float4 values[" +
-        std::to_string(std::max<std::size_t>(1, module.parameters.size())) +
+        std::to_string(std::max<std::size_t>(1, module.parameters.size()) + 2 * module.textureParameters.size()) +
         "]; };\n[[vk::binding(4, 0)]] ConstantBuffer<UnlitParameters> parameters;\n"
-        "MaterialParameters LoadGraphParameters() { MaterialParameters value;\n";
+        "MaterialParameters LoadGraphParameters(float4 textureUV) { MaterialParameters value;\n";
     std::size_t slot = 0;
     constexpr std::string_view swizzles[] = {".x", ".xy", ".xyz", ""};
     for (const auto& [name, parameter] : module.parameters)
       source += "value." + name + " = parameters.values[" + std::to_string(slot++) +
           "]" + std::string(swizzles[static_cast<std::size_t>(parameter.type)]) + ";\n";
+    source += MaterialTextureBindings::LoadSamples(module.textureParameters, std::max<std::size_t>(1, slot));
     source += "return value; }\n";
     if (textured)
       source += "#define LIGHTHOUSE_GRAPH_TEXTURED\n";
@@ -180,7 +184,7 @@ struct SceneDraw
     module.dependencies.push_back(std::move(module.evaluation));
     const auto fragment = Extended::CompileSlang({"unlit_graph_pass", std::move(source)},
         ShaderStage::Fragment, "GraphPS", module.dependencies);
-    return *graphPipelines.emplace(key, CreatePipeline(fragment, graphParameterBinding, textured)).first->second;
+    return *graphPipelines.emplace(key, CreatePipeline(fragment, graphParameterBinding, textured, module.textureParameters)).first->second;
   }
 
   static std::vector<Vec4> Pack(const Graph::MaterialInstance& instance)
@@ -259,7 +263,12 @@ struct SceneDraw
   void CreateMaterialBindings(DrawBinding& binding, const DrawState& draw)
   {
     binding.set = device.CreateDescriptorSet({draw.pipeline->setLayout});
-    const auto values = draw.instance ? Pack(*draw.instance) : std::vector{BaseColor(draw.material)};
+    auto values = draw.instance ? Pack(*draw.instance) : std::vector{BaseColor(draw.material)};
+    if (draw.instance)
+    {
+      MaterialTextureBindings::AppendCoordinates(values, draw.material);
+      graphTextures.Bind(binding.set, draw.material);
+    }
     const auto bytes = std::as_bytes(std::span(values));
     binding.parameters = device.CreateBuffer({
         .size = bytes.size(), .usage = BufferUsage::Uniform, .initialData = bytes,
@@ -280,10 +289,11 @@ struct SceneDraw
         if (!vertex)
           vertex = device.CreateShaderModule(Extended::CompileSlang(source, ShaderStage::Vertex, "SceneVS"));
         auto material = materials.GetUnlitMaterialInstance(draw.material);
-        const auto texture = BaseColorTexture(material);
+        auto instance = material.GetGraphInstance();
+        const auto texture = instance && instance->GetMaterial()->textureParameters.contains("baseColor")
+            ? TextureHandle{} : BaseColorTexture(material);
         if (texture)
           ResolveTexture(texture);
-        auto instance = material.GetGraphInstance();
         if (instance)
         {
           const auto& pipeline = GraphPipeline(materials, instance->GetMaterial(), source.source, bool(texture));
@@ -361,7 +371,9 @@ struct SceneDraw
         device.UpdateDescriptorSet(binding.set, writes);
         if (state.instance && binding.materialRevision != state.material.GetRevision())
         {
-          const auto values = Pack(*state.instance);
+          auto values = Pack(*state.instance);
+          MaterialTextureBindings::AppendCoordinates(values, state.material);
+          graphTextures.Bind(binding.set, state.material);
           Write(binding.parameters, std::as_bytes(std::span(values)));
           binding.materialRevision = state.material.GetRevision();
         }
@@ -380,6 +392,7 @@ struct SceneDraw
   }
 
   IRenderDevice& device;
+  MaterialTextureBindings graphTextures;
   ShaderModuleHandle vertex{};
   std::unique_ptr<ScenePipeline> solidPipeline, texturedPipeline;
   std::map<std::uint64_t, SampledTexture> textures;

@@ -15,12 +15,14 @@ struct SceneVertex
     [[vk::location(0)]] float2 uv : TEXCOORD0;
     [[vk::location(1)]] float3 position : TEXCOORD1;
     [[vk::location(2)]] float3 normal : TEXCOORD2;
+    [[vk::location(3)]] float4 textureUV : TEXCOORD3;
 }
 
 [shader("vertex")]
 SceneVertex ForwardVS([[vk::location(0)]] float3 position : POSITION,
                       [[vk::location(1)]] float2 uv : TEXCOORD0,
-                      [[vk::location(2)]] float3 normal : NORMAL)
+                      [[vk::location(2)]] float3 normal : NORMAL,
+                      [[vk::location(3)]] float4 textureUV : TEXCOORD3)
 {
     uint transform = instances[EESG_draw.index].y;
     float4x4 model = transforms[transform];
@@ -37,6 +39,7 @@ SceneVertex ForwardVS([[vk::location(0)]] float3 position : POSITION,
     vertex.clipPosition = mul(camera.viewProjection, world);
     vertex.position = world.xyz;
     vertex.uv = uv;
+    vertex.textureUV = textureUV;
     vertex.normal = sign(determinant) * worldNormal;
     return vertex;
 }
@@ -45,14 +48,43 @@ SceneVertex ForwardVS([[vk::location(0)]] float3 position : POSITION,
 #if LIGHTHOUSE_FORWARD_LIGHT_COUNT > 0
 struct ForwardLights { float4 values[LIGHTHOUSE_FORWARD_LIGHT_REGISTERS]; };
 [[vk::binding(4, 0)]] ConstantBuffer<ForwardLights> lights;
+
+float3 ApplyNormalMap(float3 normal, float3 tangentNormal, float3 position, float2 uv)
+{
+    // Use the same UV channel and transform as the normal map sample.
+    float3 dx = ddx(position);
+    float3 dy = ddy(position);
+    float2 duvX = ddx(uv);
+    float2 duvY = ddy(uv);
+    float determinant = duvX.x * duvY.y - duvX.y * duvY.x;
+    float3 tangent = sign(determinant) * (dx * duvY.y - dy * duvX.y);
+    tangent -= normal * dot(normal, tangent);
+    float tangentLength = dot(tangent, tangent);
+    if (abs(determinant) < 1e-12 || tangentLength < 1e-20)
+        return normal;
+
+    tangent *= rsqrt(tangentLength);
+    float3 bitangentDirection = sign(determinant) * (dy * duvX.x - dx * duvY.x);
+    float3 bitangent = cross(normal, tangent);
+    if (dot(bitangent, bitangentDirection) < 0.0)
+        bitangent = -bitangent;
+    float3 mapped = tangent * tangentNormal.x + bitangent * tangentNormal.y + normal * tangentNormal.z;
+    float mappedLength = dot(mapped, mapped);
+    return mappedLength > 1e-12 ? mapped * rsqrt(mappedLength) : normal;
+}
 #endif
 
 [shader("fragment")]
 float4 ForwardPS([[vk::location(0)]] float2 uv : TEXCOORD0,
                  [[vk::location(1)]] float3 position : TEXCOORD1,
-                 [[vk::location(2)]] float3 vertexNormal : TEXCOORD2) : SV_Target0
+                 [[vk::location(2)]] float3 vertexNormal : TEXCOORD2,
+                 [[vk::location(3)]] float4 textureUV : TEXCOORD3) : SV_Target0
 {
-    float3 color = float3(0.0);
+    SurfaceContext context;
+    context.Position = position;
+    context.UV = uv;
+    SurfaceLitResult surface = EvaluateMaterial(context, LoadParameters(textureUV));
+    float3 color = surface.Emissive;
 #if LIGHTHOUSE_FORWARD_LIGHT_COUNT > 0
     float3 toView = normalize(camera.position.xyz - position);
     float3 faceNormal = cross(ddx(position), ddy(position));
@@ -60,10 +92,7 @@ float4 ForwardPS([[vk::location(0)]] float2 uv : TEXCOORD0,
         faceNormal = -faceNormal;
     float3 normal = normalize(dot(vertexNormal, vertexNormal) > 0.0 ? vertexNormal : faceNormal);
 
-    SurfaceContext context;
-    context.Position = position;
-    context.UV = uv;
-    SurfaceLitResult surface = EvaluateMaterial(context, LoadParameters());
+    normal = ApplyNormalMap(normal, surface.TangentNormal, position, NormalCoordinates(textureUV));
 
     for (uint i = 0; i < LIGHTHOUSE_FORWARD_LIGHT_COUNT; ++i)
     {
