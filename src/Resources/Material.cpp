@@ -54,6 +54,22 @@ MaterialResource MaterialResource::FromGraphInstance(
   return MaterialResource(GraphMaterialInstance{std::move(instance)});
 }
 
+MaterialResource MaterialResource::ReuseDerived(const MaterialResource& source, std::shared_ptr<State> derived)
+{
+  MaterialResource result;
+  result.state = std::move(derived);
+  result.textures = source.textures;
+  result.sourceState = source.state;
+  return result;
+}
+
+void MaterialResource::CheckWritable() const
+{
+  Check();
+  if (sourceState)
+    throw std::logic_error("Edit the source of a derived material");
+}
+
 std::shared_ptr<const Graph::MaterialInstance> MaterialResource::GetGraphInstance() const
 {
   if (!*this)
@@ -85,7 +101,7 @@ MaterialResource MaterialResource::Instantiate(Graph::ParameterValues overrides)
 void MaterialResource::SetTexture(std::string name, TextureResource texture,
                                   std::optional<MaterialTextureCoordinates> coordinates)
 {
-  Check();
+  CheckWritable();
   if (!texture)
     throw std::invalid_argument("Material requires a texture handle");
   auto updated = *textures;
@@ -111,7 +127,7 @@ MaterialResource::GetTextureCoordinates(const std::string& name) const
 
 void MaterialResource::SetParameter(std::string name, Graph::Value value)
 {
-  Check();
+  CheckWritable();
   auto* source = std::get_if<GraphMaterialInstance>(&state->source);
   if (!source)
     throw std::invalid_argument("Parameter overrides require a graph material instance");
@@ -123,7 +139,7 @@ void MaterialResource::SetParameter(std::string name, Graph::Value value)
 
 void MaterialResource::ResetParameter(std::string_view name)
 {
-  Check();
+  CheckWritable();
   auto* source = std::get_if<GraphMaterialInstance>(&state->source);
   if (!source)
     throw std::invalid_argument("Parameter overrides require a graph material instance");

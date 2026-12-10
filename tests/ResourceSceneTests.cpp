@@ -144,7 +144,7 @@ TEST_F(ResourceSceneTest, CreatesIndependentScenesAndSharedPartHandles)
   ASSERT_EQ(resource.GetTextures().size(), 1u);
   ASSERT_EQ(resource.GetImages().size(), 1u);
   auto texture = resource.GetTextures()[0];
-  EXPECT_TRUE(materials[0].GetTextures().empty());
+  EXPECT_EQ(materials[0].GetTexture("baseColor"), texture);
   EXPECT_EQ(texture.GetSampler().magnification, SamplerFilter::Nearest);
   EXPECT_EQ(texture.GetSampler().minification, SamplerFilter::Nearest);
   EXPECT_EQ(texture.GetSampler().mipmap, SamplerMipmapFilter::Linear);
@@ -312,7 +312,11 @@ TEST_F(ResourceSceneTest, CustomImporterReceivesGLBMetadataAndSharesReturnedHand
   EXPECT_EQ(std::get<Vec3>(specular.GetGraphInstance()->Get("BaseColor")), Vec3(0, .5f, 0));
   EXPECT_EQ(std::get<float>(metalInstance->Get("Metallic")), .75f);
   EXPECT_EQ(std::get<float>(metalInstance->Get("Roughness")), .5f);
-  EXPECT_TRUE(lit.GetTextures().empty());
+  EXPECT_EQ(std::get<float>(lit.GetGraphInstance()->Get("Opacity")), .8f);
+  EXPECT_EQ(lit.GetTexture("baseColor"), fallback.GetTextures()[0]);
+  const auto litUV = lit.GetTextureCoordinates("baseColor");
+  ASSERT_TRUE(litUV && litUV->transform);
+  EXPECT_EQ(litUV->transform->channel, 2u);
   const auto defaultWorld = fallback.GetDefaultScene();
   for (const auto entity : defaultWorld.Registry().view<MeshRender>())
     EXPECT_EQ(defaultWorld.Registry().get<MeshRender>(entity).material.ResolveGraph()->shadingModel,

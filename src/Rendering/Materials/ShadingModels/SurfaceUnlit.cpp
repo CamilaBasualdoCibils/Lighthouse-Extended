@@ -9,6 +9,7 @@ void RegisterSurfaceUnlitModel(MaterialSystem& system)
       .shadingType = "lighthouse.unlit", .inputType = "StandardUnlitInputs", .function = "ShadeUnlit",
       .inputs = {{"Color", {ValueType::Float3, Float3(1.0f), "Linear RGB"}},
                  {"Opacity", {ValueType::Float, 1.0f, "Opacity"}}},
-      .implementation = {"lighthouse_surface_unlit_model", ExtendedEmbedded::ReadText("graph/ShadingModels/SurfaceUnlit.slang")}});
+      .implementation = {"lighthouse_surface_unlit_model", ExtendedEmbedded::ReadText("graph/ShadingModels/SurfaceUnlit.slang")},
+      .convertToUnlit = [](MaterialConversionBuilder&) {}});
 }
 }

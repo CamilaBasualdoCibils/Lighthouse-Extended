@@ -1,4 +1,5 @@
 #include <Lighthouse/Extended/Rendering/Materials/MaterialSystem.hpp>
+#include <Lighthouse/Extended/Rendering/Materials/MaterialConversionBuilder.hpp>
 #include <Lighthouse/Extended/Rendering/Materials/Serialization/MaterialYaml.hpp>
 #include <Lighthouse/Extended/EmbeddedResources.hpp>
 
@@ -205,7 +206,8 @@ try
       .inputs = {{"Tint", {ValueType::Float3}}},
       .implementation = {"alternate_unlit",
           "public SurfaceUnlitResult ShadeAlternate(AlternateInputs inputs) { "
-          "SurfaceUnlitResult result; result.RGBA = float4(inputs.Tint.bgr, 1.0f); return result; }"}};
+          "SurfaceUnlitResult result; result.RGBA = float4(inputs.Tint.bgr, 1.0f); return result; }"},
+      .convertToUnlit = [](MaterialConversionBuilder&) {}};
   materials.Register(alternate);
   auto alternateGraph = graph;
   alternateGraph.shadingModel = alternate.id;
@@ -218,6 +220,64 @@ try
   MaterialInstance alternatePaint(std::make_shared<const Material>(alternateGraph));
   Check(CpuEvaluation(alternateModule).Run(alternatePaint) == Float4(0, 0, 1, 1),
         "Alternate model did not evaluate its own graph output");
+
+  Check(materials.GetUnlitMaterialInstance(paint) == paint, "Unlit material should retain identity");
+  auto litGraph = graph;
+  litGraph.id = "example.materials.lit_procedural";
+  litGraph.shadingType = "lighthouse.lit";
+  litGraph.shadingModel = "lighthouse.cook_torrance";
+  litGraph.graph.outputs["BaseColor"] = litGraph.graph.outputs.at("Color");
+  litGraph.graph.outputs.erase("Color");
+  litGraph.graph.outputs["Opacity"] = Value(0.5f);
+  auto litDefinition = Lighthouse::MaterialResource::FromGraph(litGraph);
+  auto original = litDefinition.Instantiate({{"Color", Float3(0, 1, 0)}});
+  auto sibling = litDefinition.Instantiate({{"Color", Float3(0, 0, 1)}});
+  auto derived = materials.GetUnlitMaterialInstance(original);
+  auto derivedSibling = materials.GetUnlitMaterialInstance(sibling);
+  Check(derived == materials.GetUnlitMaterial(original), "Unlit conversion did not reuse the instance");
+  Check(derived != derivedSibling && derived.ResolveGraph() == derivedSibling.ResolveGraph(),
+        "Instances must share their converted graph and retain independent parameter values");
+  Check(derived.ResolveGraph()->graph.Nodes().size() == litGraph.graph.Nodes().size(),
+        "Conversion lost the procedural nodes");
+  const CpuEvaluation convertedEvaluation(materials.Compile(*derived.ResolveGraph()));
+  Check(convertedEvaluation.Run(*derived.GetGraphInstance()) == Float4(0, 1, 0, 0.5f) &&
+        convertedEvaluation.Run(*derivedSibling.GetGraphInstance()) == Float4(0, 0, 1, 0.5f),
+        "Converted graph lost its procedural color, override, or opacity");
+  original.SetParameter("Color", Float3(0.25f, 0, 0));
+  Check(derived.GetRevision() == original.GetRevision() &&
+        convertedEvaluation.Run(*derived.GetGraphInstance()) == Float4(0.25f, 0, 0, 0.5f),
+        "Derived instance did not reflect the source parameter update");
+  original.ResetParameter("Color");
+  Check(convertedEvaluation.Run(*derived.GetGraphInstance()) == Float4(1, 0, 0, 0.5f),
+        "Derived instance did not reflect the source parameter reset");
+  Reject([&] { derived.SetParameter("Color", Float3(0)); }, "Edit the source");
+  Check(!original.ResolveGraph()->graph.outputs.contains("Color") &&
+        materials.Compile(*original.ResolveGraph()).shadingModel == "lighthouse.cook_torrance",
+        "Conversion changed the original Lit graph");
+
+  auto helperModel = materials.GetShadingModel(litGraph.shadingModel);
+  helperModel.id = "example.lit.with_conversion_node";
+  helperModel.convertToUnlit = [](MaterialConversionBuilder& builder)
+  {
+    builder.AddNode("scale", {"example.math.multiply",
+        {{"A", NodeOutput{"add", "Result"}}, {"B", Value(Float3(0.5f))}}});
+    builder.SetOutput("Color", NodeOutput{"scale", "Result"});
+  };
+  materials.Register(helperModel);
+  auto helperGraph = litGraph;
+  helperGraph.shadingModel = helperModel.id;
+  auto helperMaterial = materials.GetUnlitMaterial(Lighthouse::MaterialResource::FromGraph(helperGraph));
+  Check(CpuEvaluation(materials.Compile(*helperMaterial.ResolveGraph())).Run(*helperMaterial.GetGraphInstance())
+        == Float4(0.5f, 0, 0, 1), "Conversion builder could not add a processing node");
+
+  helperModel.id = "example.lit.invalid_conversion";
+  helperModel.convertToUnlit = {};
+  Reject([&] { materials.Register(helperModel); }, "requires ConvertToUnlit");
+  helperModel.convertToUnlit = [](MaterialConversionBuilder& builder) { builder.MapOutput("Metallic", "Color"); };
+  materials.Register(helperModel);
+  helperGraph.shadingModel = helperModel.id;
+  Reject([&] { materials.GetUnlitMaterial(Lighthouse::MaterialResource::FromGraph(helperGraph)); },
+         "Cannot map source output 'Metallic' to Unlit output 'Color' with a different type");
 
   auto invalid = graph;
   invalid.shadingModel.clear();

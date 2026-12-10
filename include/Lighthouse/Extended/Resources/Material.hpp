@@ -4,6 +4,8 @@
 #include <map>
 #include <optional>
 #include <string>
+namespace Lighthouse::Extended::Materials { class MaterialSystem; }
+
 namespace Lighthouse
 {
 struct MaterialTextureTransform
@@ -44,6 +46,10 @@ class MaterialResource : public ResourceDetail::Handle<MaterialSource>
 {
 public:
   MaterialResource() = default;
+  std::uint64_t GetRevision() const noexcept
+  {
+    return sourceState ? sourceState->revision : Handle::GetRevision();
+  }
   MaterialResource* operator->()
   {
     Check();
@@ -89,6 +95,10 @@ public:
   }
 
 private:
+  friend class Extended::Materials::MaterialSystem;
+  static MaterialResource ReuseDerived(const MaterialResource& source, std::shared_ptr<State> derived);
+  void CheckWritable() const;
+
   struct TextureBindings
   {
     std::map<std::string, TextureResource> handles;
@@ -101,6 +111,7 @@ private:
   {
   }
   std::shared_ptr<TextureBindings> textures;
+  std::shared_ptr<const State> sourceState;
 };
 using MaterialHandle = MaterialResource;
 } // namespace Lighthouse

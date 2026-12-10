@@ -102,11 +102,18 @@ A custom importer can pass the texture and coordinates to
 `MaterialResource::SetTexture` when constructing its instance.
 
 The default importer creates Cook–Torrance instances from the available base
-color, metallic, and roughness factors. It warns for unsupported fields such as
-textures, alpha masking, and emissive settings. For Unlit scenes, set
-`options.materialImporter = Lighthouse::SceneMaterialImport::ImportUnlit` to use
-the Unlit importer with base-color textures. Required glTF extensions outside
-the parser's supported set remain load errors.
+color, metallic, and roughness factors. It retains the base-color texture,
+its UV settings, and the opacity factor for Unlit conversion. It warns about
+fields the Cook–Torrance pass does not use, including textures, opacity,
+alpha masking, and emissive settings. Required glTF extensions outside the
+parser's supported set remain load errors.
+
+Each Surface shading model registers its own Unlit conversion. The Unlit
+feature requests the derived material when building its draws. The derived
+material uses the original graph's nodes, reads the source's live parameters,
+and shares its texture bindings. Instances of the same source graph share a
+derived graph. The source material remains assigned to the entity. The
+XRRenderFeatures example uses the default importer and this conversion path.
 
 ## Forward rendering
 

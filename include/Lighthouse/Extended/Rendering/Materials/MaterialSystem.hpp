@@ -30,10 +30,27 @@ public:
   void LoadShaderNode(const std::filesystem::path& path);
   MaterialModule Compile(const Material& material) const;
 
+  // Both graph definitions and instances use MaterialHandle. Derived handles
+  // read their source's parameters and texture bindings.
+  Lighthouse::MaterialHandle GetUnlitMaterial(const Lighthouse::MaterialHandle& material) const
+  {
+    return GetUnlitMaterialInstance(material);
+  }
+  Lighthouse::MaterialHandle GetUnlitMaterialInstance(const Lighthouse::MaterialHandle& material) const;
+
 private:
   std::map<std::string, ShaderNode, std::less<>> nodes_;
   std::map<std::string, MaterialDomain, std::less<>> domains_;
   std::map<std::string, ShadingType, std::less<>> types_;
   std::map<std::string, ShadingModel, std::less<>> models_;
+
+  struct UnlitInstance
+  {
+    std::weak_ptr<const Material> sourceGraph;
+    std::weak_ptr<Lighthouse::MaterialResource::State> derived;
+  };
+  mutable std::map<std::weak_ptr<const Material>, std::weak_ptr<const Material>, std::owner_less<>> unlitGraphs_;
+  mutable std::map<std::uint64_t, UnlitInstance> unlitInstances_;
+  mutable unsigned conversionsSinceCleanup_{};
 };
 }

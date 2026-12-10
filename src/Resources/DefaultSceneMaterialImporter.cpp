@@ -25,7 +25,8 @@ const std::shared_ptr<const Graph::Material>& CookTorranceDefinition()
       "lighthouse.imported.cook_torrance", "Imported Cook–Torrance", "lighthouse.lit", "lighthouse.cook_torrance",
       {{"BaseColor", {Graph::ValueType::Float3, Vec3(1.0f)}},
        {"Metallic", {Graph::ValueType::Float, 0.0f}},
-       {"Roughness", {Graph::ValueType::Float, 0.5f}}});
+       {"Roughness", {Graph::ValueType::Float, 0.5f}},
+       {"Opacity", {Graph::ValueType::Float, 1.0f}}});
   return definition;
 }
 
@@ -59,6 +60,13 @@ MaterialHandle MakeInstance(const std::shared_ptr<const Graph::Material>& defini
 {
   return MaterialResource::FromGraphInstance(std::make_shared<Graph::MaterialInstance>(
       definition, std::move(values), std::string{}, name));
+}
+
+void BindColorTexture(const ImportedMaterialDescription& description, std::string_view name,
+                      MaterialHandle& material)
+{
+  if (const auto texture = description.textures.find(name); texture != description.textures.end())
+    material.SetTexture("baseColor", texture->second.texture, texture->second.coordinates);
 }
 
 void WarnUnsupported(const ImportedMaterialDescription& description, std::string_view model,
@@ -131,6 +139,7 @@ MaterialHandle ImportDefault(const ImportedMaterialDescription& description)
   if (const auto* color = FindProperty<Vec4>(description, colorProperty))
   {
     values.emplace("BaseColor", Vec3(*color));
+    values.emplace("Opacity", color->a);
     usedProperties.push_back(colorProperty);
     if (color->a != 1.0f)
       unsupportedAlpha = std::string(colorProperty) + ".a";
@@ -141,8 +150,10 @@ MaterialHandle ImportDefault(const ImportedMaterialDescription& description)
       values.emplace(parameter, static_cast<float>(*value));
       usedProperties.push_back(source);
     }
+  auto material = MakeInstance(CookTorranceDefinition(), std::move(values), description.name);
+  BindColorTexture(description, colorProperty == "diffuseFactor" ? "diffuse" : "baseColor", material);
   WarnUnsupported(description, "Cook–Torrance", usedProperties, {}, unsupportedAlpha);
-  return MakeInstance(CookTorranceDefinition(), std::move(values), description.name);
+  return material;
 }
 
 MaterialHandle ImportUnlit(const ImportedMaterialDescription& description)
@@ -152,8 +163,7 @@ MaterialHandle ImportUnlit(const ImportedMaterialDescription& description)
   const auto colorTexture = colorProperty == "diffuseFactor" ? "diffuse" : "baseColor";
   auto rgba = color ? *color : Vec4(1.0f);
   auto material = MakeInstance(UnlitDefinition(), {{"Color", Vec3(rgba)}, {"Opacity", rgba.a}}, description.name);
-  if (const auto texture = description.textures.find(colorTexture); texture != description.textures.end())
-    material.SetTexture("baseColor", texture->second.texture, texture->second.coordinates);
+  BindColorTexture(description, colorTexture, material);
   WarnUnsupported(description, "Surface Unlit Standard", {colorProperty}, colorTexture);
   return material;
 }

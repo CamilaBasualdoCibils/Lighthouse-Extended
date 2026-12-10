@@ -64,15 +64,17 @@ void Run(std::unique_ptr<IRenderDevice> device)
   const auto assetPath = directory / "material.gltf";
   std::ofstream(assetPath) << R"({
     "asset":{"version":"2.0"},
-    "extensionsUsed":["KHR_materials_unlit"],
     "images":[{"uri":"color.png"}],
     "samplers":[{"minFilter":9987}],
     "textures":[{"source":0,"sampler":0}],
-    "materials":[{"extensions":{"KHR_materials_unlit":{}},
-                  "pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]
+    "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]
   })";
-  auto texturedMaterial = Resource::LoadScene(assetPath, {.materialImporter = SceneMaterialImport::ImportUnlit})
-      .GetMaterials().at(0);
+  auto texturedMaterial = Resource::LoadScene(assetPath).GetMaterials().at(0);
+  Check(texturedMaterial.ResolveGraph()->shadingModel == "lighthouse.cook_torrance",
+        "Expected the default glTF importer to create a Cook–Torrance material");
+  const auto converted = materials->GetUnlitMaterialInstance(texturedMaterial);
+  Check(converted.GetTexture("baseColor") == texturedMaterial.GetTexture("baseColor"),
+        "Unlit conversion did not share the imported texture");
 
   Mesh3D quad;
   quad.vertices = {{{-.32f, -.65f, .5f}, {0, 0, 1}, {0, 0}},
@@ -161,7 +163,14 @@ void Run(std::unique_ptr<IRenderDevice> device)
   Check(pixel(32) == std::array{0u, 0u, 255u, 255u}, "Expected an untextured blue material");
   paint->SetParameter("Color", Vec3(0, 1, 0));
   Check(pixel(50) == std::array{0u, 255u, 0u, 255u}, "Expected green after changing the instance");
+  texturedMaterial.SetParameter("BaseColor", Vec3(0, 1, 0));
+  const auto tinted = pixel(18);
+  Check(tinted[0] == 0 && std::abs(int(tinted[1]) - 128) <= 1 && tinted[2] == 0 && tinted[3] == 255,
+        "Unlit render did not pick up the converted material's source tint");
   Check(!view.NeedsRebuild(), "Changing a material parameter invalidated the pipeline");
+  Check(converted == materials->GetUnlitMaterialInstance(texturedMaterial) &&
+        texturedMaterial.ResolveGraph()->shadingModel == "lighthouse.cook_torrance",
+        "Rendering changed the source material or regenerated its Unlit instance");
   const auto wirePixels = gpu.ReadImage(wireframe);
   Check(wirePixels.size() == size * size * 4, "Wireframe did not produce an RGBA8 image");
   bool foundEdge = false;

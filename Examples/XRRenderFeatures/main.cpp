@@ -826,8 +826,7 @@ class XRRenderFeatures final : public IApplicationExtended
      auto scene =
         Resource::LoadScene(
             "/home/camila/Downloads/main_sponza/NewSponza_Main_glTF_003.gltf",
-            SceneLoadOptions{.materialImporter = SceneMaterialImport::ImportUnlit,
-                             .textureOptions = TextureLoadOptions{.maxResolution = 512}})
+            SceneLoadOptions{.textureOptions = TextureLoadOptions{.maxResolution = 512}})
             .GetDefaultScene(); 
 
     auto origin = scene.CreateEntity("Courtyard origin");

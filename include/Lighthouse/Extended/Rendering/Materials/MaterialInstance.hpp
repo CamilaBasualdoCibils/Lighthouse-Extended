@@ -11,7 +11,8 @@ class MaterialInstance
 public:
   explicit MaterialInstance(std::shared_ptr<const Material> material,
                             ParameterValues overrides = {},
-                            std::string id = {}, std::string name = {});
+                            std::string id = {}, std::string name = {},
+                            std::shared_ptr<const MaterialInstance> parameterSource = {});
 
   const auto& GetMaterial() const { return material_; }
   const auto& GetId() const { return id_; }
@@ -23,6 +24,7 @@ public:
 private:
   std::shared_ptr<const Material> material_;
   ParameterValues overrides_;
+  std::shared_ptr<const MaterialInstance> parameterSource_;
   std::string id_, name_;
 };
 }

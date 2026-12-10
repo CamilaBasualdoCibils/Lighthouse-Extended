@@ -279,14 +279,15 @@ struct SceneDraw
       {
         if (!vertex)
           vertex = device.CreateShaderModule(Extended::CompileSlang(source, ShaderStage::Vertex, "SceneVS"));
-        const auto texture = BaseColorTexture(draw.material);
+        auto material = materials.GetUnlitMaterialInstance(draw.material);
+        const auto texture = BaseColorTexture(material);
         if (texture)
           ResolveTexture(texture);
-        auto instance = draw.material.GetGraphInstance();
+        auto instance = material.GetGraphInstance();
         if (instance)
         {
           const auto& pipeline = GraphPipeline(materials, instance->GetMaterial(), source.source, bool(texture));
-          draws.push_back({&pipeline, draw.material, std::move(instance), texture.GetID()});
+          draws.push_back({&pipeline, std::move(material), std::move(instance), texture.GetID()});
         }
         else
         {
@@ -297,7 +298,7 @@ struct SceneDraw
                 source, ShaderStage::Fragment, texture ? "TexturePS" : "SolidPS");
             pipeline = CreatePipeline(fragment, baseColorBinding, bool(texture));
           }
-          draws.push_back({pipeline.get(), draw.material, {}, texture.GetID()});
+          draws.push_back({pipeline.get(), std::move(material), {}, texture.GetID()});
         }
       }
     if (draws.empty())
