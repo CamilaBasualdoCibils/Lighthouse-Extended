@@ -45,15 +45,17 @@ public:
   }
   static Texture LoadTexture(std::filesystem::path path,
                              SamplerDesc sampler = {},
-                             ImageLoadOptions options = {})
+                             ImageLoadOptions options = {},
+                             std::optional<TextureLoadOptions> textureOptions = {})
   {
-    return Texture::FromFile(std::move(path), sampler, options);
+    return Texture::FromFile(std::move(path), sampler, options, textureOptions);
   }
   static Texture LoadEmbeddedTexture(std::filesystem::path gltf,
                                      std::uint32_t imageIndex,
-                                     SamplerDesc sampler = {})
+                                     SamplerDesc sampler = {},
+                                     std::optional<TextureLoadOptions> textureOptions = {})
   {
-    return Texture::FromGLTFEmbedded(std::move(gltf), imageIndex, sampler);
+    return Texture::FromGLTFEmbedded(std::move(gltf), imageIndex, sampler, textureOptions);
   }
 };
 } // namespace Lighthouse

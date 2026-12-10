@@ -68,7 +68,8 @@ class XRExtendedBase final : public IApplicationExtended
     auto* window = composer.GetView<WindowView>(
         composer.CreateWindowView({.title = "XRExtendedBase"}));
     auto scene = Resource::LoadScene(
-        std::filesystem::path(LIGHTHOUSE_XR_EXTENDED_ASSET_ROOT) / "DamagedHelmet.gltf")
+        std::filesystem::path(LIGHTHOUSE_XR_EXTENDED_ASSET_ROOT) / "DamagedHelmet.gltf",
+        {.materialImporter = SceneMaterialImport::ImportUnlit})
                      .GetDefaultScene();
 
     auto& output = GetRenderer().CreateView();

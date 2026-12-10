@@ -86,6 +86,7 @@ struct SceneDraw
     ImportedRenderGraphImage image{};
     ImportedRenderGraphImage::Desc desc{};
     SamplerHandle sampler{};
+    bool generateMipmaps{};
   };
   using TextureImages = std::map<std::uint64_t, RenderGraphResource>;
 
@@ -219,7 +220,32 @@ struct SceneDraw
         {.image = texture.image.handle, .mipLevelCount = desc.mipLevels});
     texture.image.layout = device.GetImageLayout(texture.image.handle);
     texture.image.subresource.mipLevelCount = desc.mipLevels;
+    texture.generateMipmaps = pixels.generateMipmaps && desc.mipLevels > 1;
     texture.sampler = device.CreateSampler(source.GetSampler());
+  }
+
+  void GenerateTextureMips()
+  {
+    std::unique_ptr<IRenderCommandList> commands;
+    for (auto& [id, texture] : textures)
+    {
+      if (!texture.generateMipmaps)
+        continue;
+      if (!commands)
+      {
+        commands = device.CreateCommandList(0);
+        commands->Begin();
+      }
+      commands->GenMipMaps({.image = texture.image.handle, .oldLayout = texture.image.layout});
+      texture.image.layout = ImageLayout::ShaderReadOnly;
+    }
+    if (commands)
+    {
+      commands->End();
+      auto& queue = *device.GetQueue(0);
+      queue.Submit(*commands);
+      queue.WaitIdle();
+    }
   }
 
   TextureImages ImportTextures(RenderGraph& graph) const
@@ -277,6 +303,7 @@ struct SceneDraw
     if (draws.empty())
       return;
 
+    GenerateTextureMips();
     cameras.resize(viewCount);
     for (auto& camera : cameras)
     {

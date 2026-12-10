@@ -1,27 +1,40 @@
 #include "SceneMaterialImport.hpp"
 
+#include <algorithm>
 #include <spdlog/spdlog.h>
 
-namespace Lighthouse::SceneMaterialImport
+namespace Lighthouse
 {
 namespace
 {
 namespace Graph = Extended::Materials;
 
-const std::shared_ptr<const Graph::Material>& PreviewDefinition()
+std::shared_ptr<const Graph::Material> MakeDefinition(
+    std::string id, std::string name, std::string type, std::string model, Graph::ParameterDefinitions parameters)
 {
-  static const auto definition = []
-  {
-    Graph::Material material{.id = "lighthouse.imported.unlit",
-        .name = "Imported Surface Unlit",
-        .domain = "lighthouse.surface", .shadingType = "lighthouse.unlit",
-        .shadingModel = "lighthouse.unlit.standard",
-        .parameters = {{"Color", {Graph::ValueType::Float3, Vec3(1.0f)}},
-                       {"Opacity", {Graph::ValueType::Float, 1.0f}}}};
-    material.graph.outputs["Color"] = Graph::ParameterReference{"Color"};
-    material.graph.outputs["Opacity"] = Graph::ParameterReference{"Opacity"};
-    return std::make_shared<const Graph::Material>(std::move(material));
-  }();
+  Graph::Material material{.id = std::move(id), .name = std::move(name), .domain = "lighthouse.surface",
+      .shadingType = std::move(type), .shadingModel = std::move(model), .parameters = std::move(parameters)};
+  for (const auto& [parameter, definition] : material.parameters)
+    material.graph.outputs.emplace(parameter, Graph::ParameterReference{parameter});
+  return std::make_shared<const Graph::Material>(std::move(material));
+}
+
+const std::shared_ptr<const Graph::Material>& CookTorranceDefinition()
+{
+  static const auto definition = MakeDefinition(
+      "lighthouse.imported.cook_torrance", "Imported Cook–Torrance", "lighthouse.lit", "lighthouse.cook_torrance",
+      {{"BaseColor", {Graph::ValueType::Float3, Vec3(1.0f)}},
+       {"Metallic", {Graph::ValueType::Float, 0.0f}},
+       {"Roughness", {Graph::ValueType::Float, 0.5f}}});
+  return definition;
+}
+
+const std::shared_ptr<const Graph::Material>& UnlitDefinition()
+{
+  static const auto definition = MakeDefinition(
+      "lighthouse.imported.unlit", "Imported Surface Unlit", "lighthouse.unlit", "lighthouse.unlit.standard",
+      {{"Color", {Graph::ValueType::Float3, Vec3(1.0f)}},
+       {"Opacity", {Graph::ValueType::Float, 1.0f}}});
   return definition;
 }
 
@@ -32,24 +45,25 @@ const T* FindProperty(const ImportedMaterialDescription& description, std::strin
   return property == description.properties.end() ? nullptr : std::get_if<T>(&property->second.value);
 }
 
-std::string_view ShadingModelName(const ImportedShadingModelID& model)
+std::string_view ColorProperty(const ImportedMaterialDescription& description)
 {
-  if (const auto* name = std::get_if<std::string>(&model))
-    return *name;
-  switch (std::get<ImportedShadingModel>(model))
-  {
-  case ImportedShadingModel::Unlit: return "Unlit";
-  case ImportedShadingModel::Lambert: return "Lambert";
-  case ImportedShadingModel::Phong: return "Phong";
-  case ImportedShadingModel::BlinnPhong: return "Blinn–Phong";
-  case ImportedShadingModel::MetallicRoughness: return "Metallic–Roughness";
-  case ImportedShadingModel::SpecularGlossiness: return "Specular–Glossiness";
-  case ImportedShadingModel::Unknown: return "Unknown";
-  }
-  return "Unknown";
+  if (FindProperty<Vec4>(description, "diffuseFactor"))
+    return "diffuseFactor";
+  if (FindProperty<Vec4>(description, "baseColorFactor"))
+    return "baseColorFactor";
+  return {};
 }
 
-void WarnUnsupported(const ImportedMaterialDescription& description, std::string_view colorTexture)
+MaterialHandle MakeInstance(const std::shared_ptr<const Graph::Material>& definition,
+                            Graph::ParameterValues values, const std::string& name = {})
+{
+  return MaterialResource::FromGraphInstance(std::make_shared<Graph::MaterialInstance>(
+      definition, std::move(values), std::string{}, name));
+}
+
+void WarnUnsupported(const ImportedMaterialDescription& description, std::string_view model,
+                     const std::vector<std::string_view>& usedProperties, std::string_view usedTexture,
+                     std::string_view unsupportedAlpha = {})
 {
   std::string skipped;
   const auto add = [&](std::string_view name)
@@ -60,63 +74,93 @@ void WarnUnsupported(const ImportedMaterialDescription& description, std::string
   };
   for (const auto& [name, property] : description.properties)
   {
+    if (std::ranges::find(usedProperties, name) != usedProperties.end())
+      continue;
     if (name == "extensions")
     {
       if (const auto* extensions = std::get_if<ImportedMaterialProperties>(&property.value))
+      {
         for (const auto& [extension, value] : *extensions)
-          if (extension != "KHR_materials_unlit")
+          if (extension != "KHR_materials_unlit" || model != "Surface Unlit Standard")
             add(extension);
+        continue;
+      }
     }
-    else if (name == "alphaMode")
+    if (name == "alphaMode")
     {
-      if (const auto* mode = std::get_if<std::string>(&property.value); mode && *mode != "OPAQUE")
-        add("alpha mode " + *mode);
+      if (const auto* mode = std::get_if<std::string>(&property.value))
+      {
+        if (*mode != "OPAQUE")
+          add("alphaMode (" + *mode + ")");
+        continue;
+      }
     }
-    else if (name == "doubleSided")
+    if (name == "alphaCutoff")
     {
-      if (const auto* enabled = std::get_if<bool>(&property.value); enabled && *enabled)
-        add(name);
+      const auto* mode = FindProperty<std::string>(description, "alphaMode");
+      const auto* cutoff = std::get_if<double>(&property.value);
+      if ((!mode || *mode != "MASK") && cutoff && *cutoff == 0.5)
+        continue;
     }
-    else if (name == "emissiveFactor")
-    {
-      if (const auto* emissive = std::get_if<Vec3>(&property.value); emissive && *emissive != Vec3(0))
-        add(name);
-    }
-    else if (name != "baseColorFactor" && name != "diffuseFactor" && name != "alphaCutoff" && name != "extras")
-      add(name);
+    if (name == "doubleSided" && std::get_if<bool>(&property.value) && !std::get<bool>(property.value))
+      continue;
+    if (name == "emissiveFactor" && std::get_if<Vec3>(&property.value) && std::get<Vec3>(property.value) == Vec3(0))
+      continue;
+    add(name);
   }
   for (const auto& [name, texture] : description.textures)
-    if (name != colorTexture)
+    if (name != usedTexture)
       add(name + " texture");
+  if (!unsupportedAlpha.empty())
+    add(unsupportedAlpha);
 
   if (!skipped.empty())
-    spdlog::warn("Scene material '{}' ({}) has properties unused by Surface Unlit Standard: {}",
-                 description.name, description.sourceFormat, skipped);
+    spdlog::warn("Scene material '{}' ({}) has fields unsupported by {}: {}",
+                 description.name, description.sourceFormat, model, skipped);
 }
 } // namespace
 
+namespace SceneMaterialImport
+{
 MaterialHandle ImportDefault(const ImportedMaterialDescription& description)
 {
-  if (description.shadingModel != ImportedShadingModelID{ImportedShadingModel::Unlit})
-    spdlog::warn("Scene material '{}' ({}) uses unsupported shading model '{}'; using a Surface Unlit Standard preview",
-                 description.name, description.sourceFormat, ShadingModelName(description.shadingModel));
+  Graph::ParameterValues values;
+  std::vector<std::string_view> usedProperties;
+  std::string unsupportedAlpha;
+  const auto colorProperty = ColorProperty(description);
+  if (const auto* color = FindProperty<Vec4>(description, colorProperty))
+  {
+    values.emplace("BaseColor", Vec3(*color));
+    usedProperties.push_back(colorProperty);
+    if (color->a != 1.0f)
+      unsupportedAlpha = std::string(colorProperty) + ".a";
+  }
+  for (const auto& [source, parameter] : {std::pair{"metallicFactor", "Metallic"}, {"roughnessFactor", "Roughness"}})
+    if (const auto* value = FindProperty<double>(description, source))
+    {
+      values.emplace(parameter, static_cast<float>(*value));
+      usedProperties.push_back(source);
+    }
+  WarnUnsupported(description, "Cook–Torrance", usedProperties, {}, unsupportedAlpha);
+  return MakeInstance(CookTorranceDefinition(), std::move(values), description.name);
+}
 
-  const auto* color = FindProperty<Vec4>(description, "diffuseFactor");
-  const auto colorTexture = color ? "diffuse" : "baseColor";
-  if (!color)
-    color = FindProperty<Vec4>(description, "baseColorFactor");
-  const auto rgba = color ? *color : Vec4(1.0f);
-  auto material = MaterialResource::FromGraphInstance(std::make_shared<Graph::MaterialInstance>(
-      PreviewDefinition(), Graph::ParameterValues{{"Color", Vec3(rgba)}, {"Opacity", rgba.a}},
-      std::string{}, description.name));
+MaterialHandle ImportUnlit(const ImportedMaterialDescription& description)
+{
+  const auto colorProperty = ColorProperty(description);
+  const auto* color = FindProperty<Vec4>(description, colorProperty);
+  const auto colorTexture = colorProperty == "diffuseFactor" ? "diffuse" : "baseColor";
+  auto rgba = color ? *color : Vec4(1.0f);
+  auto material = MakeInstance(UnlitDefinition(), {{"Color", Vec3(rgba)}, {"Opacity", rgba.a}}, description.name);
   if (const auto texture = description.textures.find(colorTexture); texture != description.textures.end())
     material.SetTexture("baseColor", texture->second.texture, texture->second.coordinates);
-  WarnUnsupported(description, colorTexture);
+  WarnUnsupported(description, "Surface Unlit Standard", {colorProperty}, colorTexture);
   return material;
 }
 
-MaterialHandle UnassignedMaterial()
+MaterialHandle UnassignedMaterial(bool useDefaultImporter)
 {
-  return MaterialResource::FromGraphInstance(std::make_shared<Graph::MaterialInstance>(PreviewDefinition()));
+  return MakeInstance(useDefaultImporter ? CookTorranceDefinition() : UnlitDefinition(), {});
 }
-} // namespace Lighthouse::SceneMaterialImport
+} // namespace SceneMaterialImport
+} // namespace Lighthouse

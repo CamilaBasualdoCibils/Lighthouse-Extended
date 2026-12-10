@@ -51,9 +51,16 @@ struct ImportedMaterialDescription
   std::map<std::string, ImportedMaterialTexture, std::less<>> textures;
 };
 
+namespace SceneMaterialImport
+{
+// Opt-in importer for scenes rendered through Unlit, including base-color textures.
+MaterialHandle ImportUnlit(const ImportedMaterialDescription& description);
+}
+
 struct SceneLoadOptions
 {
   // Called during loading, once for each declared source material.
   std::function<MaterialHandle(const ImportedMaterialDescription&)> materialImporter;
+  std::optional<TextureLoadOptions> textureOptions;
 };
 } // namespace Lighthouse

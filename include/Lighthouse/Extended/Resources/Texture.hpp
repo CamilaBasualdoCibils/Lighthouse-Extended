@@ -8,6 +8,8 @@ struct FileTextureResource
 {
   FileImage file;
   SamplerDesc sampler;
+  std::optional<TextureLoadOptions> textureOptions;
+  std::optional<TextureColorSpace> colorSpace;
 };
 
 struct GLTFEmbeddedTextureResource
@@ -15,6 +17,8 @@ struct GLTFEmbeddedTextureResource
   std::filesystem::path path;
   std::uint32_t imageIndex;
   SamplerDesc sampler;
+  std::optional<TextureLoadOptions> textureOptions;
+  std::optional<TextureColorSpace> colorSpace;
 };
 
 using TextureSource = std::variant<FileTextureResource, GLTFEmbeddedTextureResource>;
@@ -26,10 +30,14 @@ public:
 
   static TextureResource FromFile(std::filesystem::path path,
                                   SamplerDesc sampler = {},
-                                  ImageLoadOptions options = {});
+                                  ImageLoadOptions options = {},
+                                  std::optional<TextureLoadOptions> textureOptions = {},
+                                  std::optional<TextureColorSpace> colorSpace = {});
   static TextureResource FromGLTFEmbedded(std::filesystem::path path,
                                          std::uint32_t imageIndex,
-                                         SamplerDesc sampler = {});
+                                         SamplerDesc sampler = {},
+                                         std::optional<TextureLoadOptions> textureOptions = {},
+                                         std::optional<TextureColorSpace> colorSpace = {});
 
   // Creating a handle never performs file IO. Resolve decodes its pixels on demand.
   ImageData Resolve() const;

@@ -47,7 +47,6 @@ file(GLOB_RECURSE extended_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR
 add_library(LighthouseExtended STATIC ${extended_sources})
 add_library(Lighthouse::Extended ALIAS LighthouseExtended)
 target_include_directories(LighthouseExtended PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
-target_include_directories(LighthouseExtended SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/extern/stb")
 target_compile_features(LighthouseExtended PUBLIC cxx_std_23)
 target_link_libraries(LighthouseExtended PUBLIC Lighthouse::Engine Lighthouse::ExtendedEmbedded EnTT::EnTT PRIVATE slang::slang nlohmann_json::nlohmann_json)
 if(LIGHTHOUSE_IMGUI)

@@ -88,15 +88,14 @@ std::uint32_t ReadIndex(const Json& entry)
 }
 
 void AddTexture(ImportedMaterialDescription& result, const std::string& name,
-                const Json& owner, const char* property, std::span<const TextureHandle> textures)
+                const Json& owner, const char* property, const GLTFTextureResolver& resolveTexture,
+                TextureColorSpace colorSpace = TextureColorSpace::Linear)
 {
   const auto entry = owner.find(property);
   if (entry == owner.end())
     return;
   const auto index = ReadIndex(entry->at("index"));
-  if (index >= textures.size())
-    throw std::out_of_range("glTF material texture index");
-  const auto& texture = textures[index];
+  const auto texture = resolveTexture(index, colorSpace);
   MaterialTextureCoordinates coordinates;
   if (const auto channel = entry->find("texCoord"); channel != entry->end())
     coordinates.channel = ReadIndex(*channel);
@@ -122,7 +121,7 @@ void AddTexture(ImportedMaterialDescription& result, const std::string& name,
 }
 
 ImportedMaterialDescription Describe(const MaterialAsset& material, const Json& json,
-                                     std::span<const TextureHandle> textures)
+                                     const GLTFTextureResolver& resolveTexture)
 {
   const auto pbr = json.value("pbrMetallicRoughness", Json::object());
   const auto extensions = json.value("extensions", Json::object());
@@ -140,7 +139,7 @@ ImportedMaterialDescription Describe(const MaterialAsset& material, const Json& 
     result.shadingModel = ImportedShadingModel::SpecularGlossiness;
     result.properties.emplace("diffuseFactor", ImportedMaterialProperty{
         legacy->contains("diffuseFactor") ? ReadVec4(legacy->at("diffuseFactor")) : Vec4(1.0f)});
-    AddTexture(result, "diffuse", *legacy, "diffuseTexture", textures);
+    AddTexture(result, "diffuse", *legacy, "diffuseTexture", resolveTexture, TextureColorSpace::SRGB);
   }
 
   const bool metallicRoughness = result.shadingModel == ImportedShadingModelID{ImportedShadingModel::MetallicRoughness};
@@ -156,45 +155,51 @@ ImportedMaterialDescription Describe(const MaterialAsset& material, const Json& 
     result.properties.emplace("occlusionStrength",
                               ImportedMaterialProperty{double(material.occlusionTexture->strength)});
 
-  AddTexture(result, "baseColor", pbr, "baseColorTexture", textures);
-  AddTexture(result, "metallicRoughness", pbr, "metallicRoughnessTexture", textures);
-  AddTexture(result, "normal", json, "normalTexture", textures);
-  AddTexture(result, "occlusion", json, "occlusionTexture", textures);
-  AddTexture(result, "emissive", json, "emissiveTexture", textures);
+  AddTexture(result, "baseColor", pbr, "baseColorTexture", resolveTexture, TextureColorSpace::SRGB);
+  AddTexture(result, "metallicRoughness", pbr, "metallicRoughnessTexture", resolveTexture);
+  AddTexture(result, "normal", json, "normalTexture", resolveTexture);
+  AddTexture(result, "occlusion", json, "occlusionTexture", resolveTexture);
+  AddTexture(result, "emissive", json, "emissiveTexture", resolveTexture, TextureColorSpace::SRGB);
   if (json.contains("extras"))
     result.properties.emplace("extras", ReadProperty(json.at("extras")));
 
   // Extension payloads keep their original names and structure. Resolve known
   // texture fields alongside the payload so importers have lazy handles.
-  constexpr std::pair<const char*, const char*> extensionTextures[] = {
+  struct ExtensionTexture
+  {
+    const char* extension;
+    const char* property;
+    TextureColorSpace colorSpace = TextureColorSpace::Linear;
+  };
+  constexpr ExtensionTexture extensionTextures[] = {
       {"KHR_materials_anisotropy", "anisotropyTexture"},
       {"KHR_materials_clearcoat", "clearcoatTexture"},
       {"KHR_materials_clearcoat", "clearcoatRoughnessTexture"},
       {"KHR_materials_clearcoat", "clearcoatNormalTexture"},
       {"KHR_materials_diffuse_transmission", "diffuseTransmissionTexture"},
-      {"KHR_materials_diffuse_transmission", "diffuseTransmissionColorTexture"},
+      {"KHR_materials_diffuse_transmission", "diffuseTransmissionColorTexture", TextureColorSpace::SRGB},
       {"KHR_materials_iridescence", "iridescenceTexture"},
       {"KHR_materials_iridescence", "iridescenceThicknessTexture"},
-      {"KHR_materials_pbrSpecularGlossiness", "specularGlossinessTexture"},
-      {"KHR_materials_sheen", "sheenColorTexture"},
+      {"KHR_materials_pbrSpecularGlossiness", "specularGlossinessTexture", TextureColorSpace::SRGB},
+      {"KHR_materials_sheen", "sheenColorTexture", TextureColorSpace::SRGB},
       {"KHR_materials_sheen", "sheenRoughnessTexture"},
       {"KHR_materials_specular", "specularTexture"},
-      {"KHR_materials_specular", "specularColorTexture"},
+      {"KHR_materials_specular", "specularColorTexture", TextureColorSpace::SRGB},
       {"KHR_materials_transmission", "transmissionTexture"},
       {"KHR_materials_volume", "thicknessTexture"},
   };
   if (!extensions.empty())
     result.properties.emplace("extensions", ReadProperty(extensions));
-  for (const auto& [extension, property] : extensionTextures)
+  for (const auto& [extension, property, colorSpace] : extensionTextures)
     if (const auto entry = extensions.find(extension); entry != extensions.end())
-      AddTexture(result, std::string(extension) + "." + property, *entry, property, textures);
+      AddTexture(result, std::string(extension) + "." + property, *entry, property, resolveTexture, colorSpace);
   return result;
 }
 } // namespace
 
 std::vector<ImportedMaterialDescription> DescribeGLTFMaterials(
     const std::filesystem::path& path, const GLTFAsset& asset,
-    std::span<const TextureHandle> textures)
+    const GLTFTextureResolver& resolveTexture)
 {
   std::vector<ImportedMaterialDescription> result;
   if (asset.materials.empty())
@@ -207,7 +212,7 @@ std::vector<ImportedMaterialDescription> DescribeGLTFMaterials(
       throw std::runtime_error("glTF material catalog does not match its document");
     result.reserve(materials.size());
     for (std::size_t i = 0; i < materials.size(); ++i)
-      result.push_back(Describe(asset.materials[i], materials[i], textures));
+      result.push_back(Describe(asset.materials[i], materials[i], resolveTexture));
   }
   catch (const std::exception& error)
   {

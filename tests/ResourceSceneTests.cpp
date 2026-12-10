@@ -2,12 +2,17 @@
 #include <array>
 #include <chrono>
 #include <fstream>
+#include <span>
+#include <sstream>
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
 #include <gtest/gtest.h>
 
 using namespace Lighthouse;
 namespace
 {
-void WriteGLB(const std::filesystem::path& path, std::string json)
+void WriteGLB(const std::filesystem::path& path, std::string json,
+              std::span<const unsigned char> binary = {})
 {
   while (json.size() % 4)
     json += ' ';
@@ -20,10 +25,19 @@ void WriteGLB(const std::filesystem::path& path, std::string json)
   };
   output.write("glTF", 4);
   word(2);
-  word(20 + static_cast<std::uint32_t>(json.size()));
+  const auto binarySize = static_cast<std::uint32_t>((binary.size() + 3) / 4 * 4);
+  word(20 + static_cast<std::uint32_t>(json.size()) + (binary.empty() ? 0 : 8 + binarySize));
   word(static_cast<std::uint32_t>(json.size()));
   output.write("JSON", 4);
   output.write(json.data(), json.size());
+  if (!binary.empty())
+  {
+    word(binarySize);
+    output.write("BIN\0", 4);
+    output.write(reinterpret_cast<const char*>(binary.data()), binary.size());
+    for (auto i = binary.size(); i < binarySize; ++i)
+      output.put(0);
+  }
 }
 
 class ResourceSceneTest : public testing::Test
@@ -125,12 +139,12 @@ TEST_F(ResourceSceneTest, CreatesIndependentScenesAndSharedPartHandles)
   EXPECT_EQ(models[0], resource.GetModels()[0]);
   const auto gltf = std::get<Resource::GLTFScene>(resource.GetSource()).asset;
   EXPECT_EQ(std::get<Resource::GLTFModel>(models[0].GetSource()).asset, gltf);
-  EXPECT_EQ(materials[0].ResolveGraph()->shadingModel, "lighthouse.unlit.standard");
-  EXPECT_EQ(std::get<Vec3>(materials[0].GetGraphInstance()->Get("Color")), Vec3(1.0f));
+  EXPECT_EQ(materials[0].ResolveGraph()->shadingModel, "lighthouse.cook_torrance");
+  EXPECT_EQ(std::get<Vec3>(materials[0].GetGraphInstance()->Get("BaseColor")), Vec3(1.0f));
   ASSERT_EQ(resource.GetTextures().size(), 1u);
   ASSERT_EQ(resource.GetImages().size(), 1u);
   auto texture = resource.GetTextures()[0];
-  EXPECT_EQ(materials[0].GetTexture("baseColor"), texture);
+  EXPECT_TRUE(materials[0].GetTextures().empty());
   EXPECT_EQ(texture.GetSampler().magnification, SamplerFilter::Nearest);
   EXPECT_EQ(texture.GetSampler().minification, SamplerFilter::Nearest);
   EXPECT_EQ(texture.GetSampler().mipmap, SamplerMipmapFilter::Linear);
@@ -231,7 +245,7 @@ TEST(ResourceHandles, EmbeddedTextureLoadsItsGltfOnlyWhenResolved)
                    "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]})";
   EXPECT_EQ(texture.Resolve().GetResolution(), UVec2(2, 2));
 
-  const auto scene = Resource::LoadScene(path);
+  const auto scene = Resource::LoadScene(path, {.materialImporter = SceneMaterialImport::ImportUnlit});
   const auto imported = scene.GetMaterials().at(0).GetTexture("baseColor");
   EXPECT_TRUE(std::holds_alternative<GLTFEmbeddedTextureResource>(imported.GetSource()));
   EXPECT_EQ(imported.Resolve().GetResolution(), UVec2(2, 2));
@@ -253,7 +267,7 @@ TEST_F(ResourceSceneTest, CustomImporterReceivesGLBMetadataAndSharesReturnedHand
     "textures":[{"source":0,"sampler":0}],
     "materials":[
       {"name":"Unlit","alphaMode":"MASK","alphaCutoff":0.25,"doubleSided":true,
-       "pbrMetallicRoughness":{"baseColorFactor":[0.25,0.5,0.75,1],
+       "pbrMetallicRoughness":{"baseColorFactor":[0.25,0.5,0.75,0.8],
          "baseColorTexture":{"index":0,"texCoord":1,"extensions":{"KHR_texture_transform":
            {"offset":[0.25,0.5],"rotation":0.5,"scale":[2,3],"texCoord":2}}}},
        "extensions":{"KHR_materials_unlit":{},"VENDOR_values":{"amount":0.5,"values":[true,7,null]}}},
@@ -270,13 +284,41 @@ TEST_F(ResourceSceneTest, CustomImporterReceivesGLBMetadataAndSharesReturnedHand
     "nodes":[{"name":"Mesh","mesh":0}],"scenes":[{"name":"Imported","nodes":[0]}]
   })");
 
-  auto fallback = Resource::LoadScene(path);
+  std::ostringstream warnings;
+  auto fallback = [&]
+  {
+    struct RestoreLogger
+    {
+      std::shared_ptr<spdlog::logger> saved = spdlog::default_logger();
+      ~RestoreLogger() { spdlog::set_default_logger(std::move(saved)); }
+    } restoreLogger;
+    spdlog::set_default_logger(std::make_shared<spdlog::logger>(
+        "scene-import-test", std::make_shared<spdlog::sinks::ostream_sink_mt>(warnings)));
+    return Resource::LoadScene(path);
+  }();
+  const auto log = warnings.str();
+  for (const auto* field : {"baseColorFactor.a", "alphaMode (MASK)", "alphaCutoff",
+                            "doubleSided", "baseColor texture", "normal texture", "emissiveFactor",
+                            "KHR_materials_pbrSpecularGlossiness", "VENDOR_values"})
+    EXPECT_NE(log.find(field), std::string::npos) << log;
+  EXPECT_EQ(log.find("metallicFactor"), std::string::npos) << log;
+  EXPECT_EQ(log.find("roughnessFactor"), std::string::npos) << log;
   ASSERT_EQ(fallback.GetMaterials().size(), 3u);
-  auto unlit = fallback.GetMaterials()[0];
-  auto specular = fallback.GetMaterials()[1];
+  const auto lit = fallback.GetMaterials()[0];
+  const auto specular = fallback.GetMaterials()[1];
+  const auto metalInstance = fallback.GetMaterials()[2].GetGraphInstance();
+  EXPECT_EQ(lit.ResolveGraph()->shadingModel, "lighthouse.cook_torrance");
+  EXPECT_EQ(std::get<Vec3>(lit.GetGraphInstance()->Get("BaseColor")), Vec3(.25f, .5f, .75f));
+  EXPECT_EQ(std::get<Vec3>(specular.GetGraphInstance()->Get("BaseColor")), Vec3(0, .5f, 0));
+  EXPECT_EQ(std::get<float>(metalInstance->Get("Metallic")), .75f);
+  EXPECT_EQ(std::get<float>(metalInstance->Get("Roughness")), .5f);
+  EXPECT_TRUE(lit.GetTextures().empty());
+  const auto defaultWorld = fallback.GetDefaultScene();
+  for (const auto entity : defaultWorld.Registry().view<MeshRender>())
+    EXPECT_EQ(defaultWorld.Registry().get<MeshRender>(entity).material.ResolveGraph()->shadingModel,
+              "lighthouse.cook_torrance");
+  auto unlit = Resource::LoadScene(path, {.materialImporter = SceneMaterialImport::ImportUnlit}).GetMaterials()[0];
   EXPECT_EQ(unlit.ResolveGraph()->shadingModel, "lighthouse.unlit.standard");
-  EXPECT_EQ(std::get<Vec3>(unlit.GetGraphInstance()->Get("Color")), Vec3(.25f, .5f, .75f));
-  EXPECT_EQ(std::get<Vec3>(specular.GetGraphInstance()->Get("Color")), Vec3(0, .5f, 0));
   const auto importedUV = unlit.GetTextureCoordinates("baseColor");
   ASSERT_TRUE(importedUV && importedUV->transform);
   EXPECT_EQ(importedUV->transform->channel, 2u);
@@ -312,7 +354,7 @@ TEST_F(ResourceSceneTest, CustomImporterReceivesGLBMetadataAndSharesReturnedHand
   EXPECT_EQ(std::get<Vec3>(metal.properties.at("emissiveFactor").value), Vec3(0, 0, 1));
   for (const auto* name : {"metallicRoughness", "normal", "occlusion", "emissive"})
     EXPECT_TRUE(metal.textures.contains(name));
-  EXPECT_EQ(std::get<Vec4>(description.properties.at("baseColorFactor").value), Vec4(.25f, .5f, .75f, 1));
+  EXPECT_EQ(std::get<Vec4>(description.properties.at("baseColorFactor").value), Vec4(.25f, .5f, .75f, .8f));
   EXPECT_EQ(std::get<std::string>(description.properties.at("alphaMode").value), "MASK");
   EXPECT_EQ(std::get<double>(description.properties.at("alphaCutoff").value), .25);
   EXPECT_TRUE(std::get<bool>(description.properties.at("doubleSided").value));
@@ -404,4 +446,63 @@ shadingType: lighthouse.unlit
 shadingModel: lighthouse.unlit.standard
 )";
   EXPECT_EQ(material.ResolveGraph()->id, "test.lazy");
+}
+
+TEST_F(ResourceSceneTest, ForwardsTextureResolutionOptionsAndSeparatesColorUses)
+{
+  constexpr unsigned char png[] = {
+      137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,4,0,0,0,2,8,6,0,0,0,127,168,125,99,
+      0,0,0,21,73,68,65,84,120,156,99,96,96,96,96,248,255,255,255,127,100,26,69,0,0,239,50,15,241,
+      21,113,254,20,0,0,0,0,73,69,78,68,174,66,96,130};
+  static_assert(sizeof(png) == 78);
+  const auto scenePath = directory / "textures.glb";
+  WriteGLB(scenePath, R"({
+    "asset":{"version":"2.0"},
+    "buffers":[{"byteLength":78}],
+    "bufferViews":[{"buffer":0,"byteLength":78}],
+    "images":[{"uri":"external.png"},{"bufferView":0,"mimeType":"image/png"}],
+    "textures":[{"source":0},{"source":1}],
+    "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":1},
+                  "metallicRoughnessTexture":{"index":1}},"emissiveTexture":{"index":1}}],
+    "nodes":[{"name":"Root"}],
+    "scenes":[{"name":"Texture options","nodes":[0]}]
+  })", png);
+  const auto original = Resource::LoadScene(scenePath);
+  MaterialHandle imported;
+  TextureHandle color, data, emissive;
+  SceneLoadOptions options{
+      .materialImporter = [&](const ImportedMaterialDescription& source)
+      {
+        color = source.textures.at("baseColor").texture;
+        data = source.textures.at("metallicRoughness").texture;
+        emissive = source.textures.at("emissive").texture;
+        imported = MaterialResource::FromData();
+        imported.SetTexture("baseColor", color);
+        return imported;
+      },
+      .textureOptions = TextureLoadOptions{.resolutionDivisor = 2}};
+  const auto scene = Resource::LoadScene(scenePath, options);
+  const auto world = Scene::LoadScene(scenePath, options);
+  EXPECT_EQ(world.Name(), "Texture options");
+  EXPECT_EQ(original.GetTextures().at(1).Resolve().GetResolution(), UVec2(4, 2));
+  EXPECT_EQ(scene.GetTextures().at(1).Resolve().GetResolution(), UVec2(2, 1));
+  EXPECT_NE(original.GetTextures().at(1), scene.GetTextures().at(1));
+
+  // Repeated uses of one encoded texture share a handle within each color space.
+  EXPECT_EQ(color, emissive);
+  EXPECT_NE(color, data);
+  EXPECT_EQ(color.Resolve().GetData()[0], std::byte{188});
+  EXPECT_EQ(data.Resolve().GetData()[0], std::byte{128});
+
+  std::filesystem::copy_file(std::filesystem::path(LIGHTHOUSE_TEST_SOURCE_DIR) / "tests/Fixtures/Decoder.png",
+                             directory / "external.png");
+  EXPECT_EQ(original.GetTextures().at(0).Resolve().GetResolution(), UVec2(2, 2));
+  EXPECT_EQ(scene.GetTextures().at(0).Resolve().GetResolution(), UVec2(1, 1));
+  const auto standalone = Resource::LoadTexture(directory / "external.png", {},
+      {.mipPolicy = MipPolicy::None}, TextureLoadOptions{.minResolution = 4});
+  const auto resized = standalone.Resolve();
+  EXPECT_EQ(resized.GetResolution(), UVec2(4, 4));
+  EXPECT_FALSE(resized.generateMipmaps);
+  const auto embedded = Resource::LoadEmbeddedTexture(scenePath, 1, {}, TextureLoadOptions{.minResolution = 8});
+  EXPECT_EQ(embedded.Resolve().GetResolution(), UVec2(8, 4));
 }

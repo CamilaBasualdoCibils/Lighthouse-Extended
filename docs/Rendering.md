@@ -101,10 +101,12 @@ such as `baseColor` provide lazy handles, sampler settings, and UV coordinates.
 A custom importer can pass the texture and coordinates to
 `MaterialResource::SetTexture` when constructing its instance.
 
-The default importer uses Surface Unlit Standard. It warns when approximating
-other shading models with an Unlit preview or skipping source settings such as
-alpha masking and blending. Required glTF extensions outside the parser's
-supported set remain load errors.
+The default importer creates Cook–Torrance instances from the available base
+color, metallic, and roughness factors. It warns for unsupported fields such as
+textures, alpha masking, and emissive settings. For Unlit scenes, set
+`options.materialImporter = Lighthouse::SceneMaterialImport::ImportUnlit` to use
+the Unlit importer with base-color textures. Required glTF extensions outside
+the parser's supported set remain load errors.
 
 ## Forward rendering
 
@@ -153,3 +155,28 @@ and shadows are outside this pass. Call
 Run `LighthouseExtendedMaterialsExample` to open the Forward sphere scene.
 The columns show Lambert, Phong, and Cook–Torrance, with two distinct materials
 per column. The headless material validation remains a separate test target.
+
+## Texture resolution during loading
+
+```cpp
+Lighthouse::SceneLoadOptions options;
+options.textureOptions = Lighthouse::TextureLoadOptions{
+    .resolutionDivisor = 2,
+    .minResolution = 128,
+    .maxResolution = 2048};
+auto scene = Lighthouse::Scene::LoadScene("scene.glb", options);
+```
+
+The options apply to file and embedded textures when their pixels are resolved.
+An explicit target overrides the divisor. With aspect preservation enabled, the
+original image fits inside the target rectangle before the longest side is
+clamped. A minimum can upscale a texture. The default resize filters are Box
+for downscaling and Cubic for upscaling. Sampler settings remain independent.
+
+In Engine, `Assets::LoadTexture` loads a standalone texture. Pass
+`GLTFLoadOptions::textureOptions` to `Assets::ParseGLTF` and resolve a texture
+index with `Assets::LoadGLTFTexture`. For textures used as both color and data,
+the direct resolver accepts an explicit color space. Scene material bindings
+already select the color space for their slot. If the base resolution changes,
+mipmaps are regenerated from the resized image unless the resource requests
+`MipPolicy::None`.

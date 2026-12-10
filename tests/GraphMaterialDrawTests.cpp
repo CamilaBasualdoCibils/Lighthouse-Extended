@@ -66,11 +66,13 @@ void Run(std::unique_ptr<IRenderDevice> device)
     "asset":{"version":"2.0"},
     "extensionsUsed":["KHR_materials_unlit"],
     "images":[{"uri":"color.png"}],
-    "textures":[{"source":0}],
+    "samplers":[{"minFilter":9987}],
+    "textures":[{"source":0,"sampler":0}],
     "materials":[{"extensions":{"KHR_materials_unlit":{}},
                   "pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]
   })";
-  auto texturedMaterial = Resource::LoadScene(assetPath).GetMaterials().at(0);
+  auto texturedMaterial = Resource::LoadScene(assetPath, {.materialImporter = SceneMaterialImport::ImportUnlit})
+      .GetMaterials().at(0);
 
   Mesh3D quad;
   quad.vertices = {{{-.32f, -.65f, .5f}, {0, 0, 1}, {0, 0}},
@@ -78,14 +80,18 @@ void Run(std::unique_ptr<IRenderDevice> device)
                    {{.32f, .65f, .5f}, {0, 0, 1}, {1, 1}},
                    {{-.32f, .65f, .5f}, {0, 0, 1}, {0, 1}}};
   quad.indices = {0, 1, 2, 0, 2, 3};
-  auto model = ModelResource::FromData(std::move(quad));
+  auto model = ModelResource::FromData(quad);
+  // The repeated texture must sample a lower mip even at the center.
+  for (auto& vertex : quad.vertices)
+    vertex.uv *= 128.0f;
+  const auto texturedModel = ModelResource::FromData(std::move(quad));
   Scene scene("Graph material on MeshRender");
   auto graphEntity = scene.CreateEntity("Graph Unlit");
   graphEntity.Add<Transform>().SetPos({.55f, 0, 0});
   graphEntity.Add<MeshRender>(model, paint);
   auto texturedEntity = scene.CreateEntity("Textured Unlit");
   texturedEntity.Add<Transform>().SetPos({-.55f, 0, 0});
-  texturedEntity.Add<MeshRender>(model, texturedMaterial);
+  texturedEntity.Add<MeshRender>(texturedModel, texturedMaterial);
   auto solidEntity = scene.CreateEntity("Solid Unlit");
   solidEntity.Add<Transform>();
   solidEntity.Add<MeshRender>(model, MaterialResource::FromData({.baseColorFactor = {0, 0, 1, 1}}));
@@ -148,9 +154,8 @@ void Run(std::unique_ptr<IRenderDevice> device)
         return false;
     return true;
   };
-  // Vulkan encodes the output to sRGB. The OpenGL framebuffer returns linear bytes.
-  Check((near({64, 128, 192}) || near({13, 55, 134})) && textured[3] == 255u,
-        "Expected Unlit to sample the material's file texture, got (" +
+  Check(near({64, 128, 192}) && textured[3] == 255u,
+        "Expected Unlit to sample a generated mip and encode to sRGB, got (" +
             std::to_string(textured[0]) + ", " + std::to_string(textured[1]) + ", " +
             std::to_string(textured[2]) + ", " + std::to_string(textured[3]) + ")");
   Check(pixel(32) == std::array{0u, 0u, 255u, 255u}, "Expected an untextured blue material");
@@ -187,8 +192,20 @@ outputs:
 )"))).Instantiate();
   const auto phong = paint("lighthouse.phong",
       "  DiffuseColor: {value: [0, 0, 0]}\n  SpecularColor: {value: [0, 0.5, 0]}\n");
-  const auto cookTorrance = paint("lighthouse.cook_torrance",
-      "  BaseColor: {value: [0, 0, 1]}\n  Metallic: {value: 1}\n  Roughness: {value: 0.7}\n");
+  const auto path = std::filesystem::temp_directory_path() /
+      ("lighthouse-cook-torrance-draw-" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".gltf");
+  struct RemoveFixture
+  {
+    std::filesystem::path path;
+    ~RemoveFixture() { std::error_code error; std::filesystem::remove(path, error); }
+  } cleanup{path};
+  std::ofstream(path) << R"({
+    "asset":{"version":"2.0"},
+    "materials":[{"pbrMetallicRoughness":{"baseColorFactor":[0,0,1,1],
+                  "metallicFactor":1,"roughnessFactor":0.7}}]
+  })";
+  const auto cookTorrance = Resource::LoadScene(path).GetMaterials().at(0);
 
   Mesh3D quad;
   quad.vertices = {{{-.24f, -.5f, .5f}, {0, 0, 1}, {0, 0}},

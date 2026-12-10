@@ -9,11 +9,11 @@ namespace Lighthouse
 {
 namespace
 {
-GLTFScene LoadGLTFSource(std::filesystem::path path)
+GLTFScene LoadGLTFSource(std::filesystem::path path, const SceneLoadOptions& options)
 {
   if (path.empty())
     throw std::invalid_argument("Scene resource requires a glTF path");
-  auto asset = std::make_shared<const GLTFAsset>(Assets::ParseGLTF(path));
+  auto asset = std::make_shared<const GLTFAsset>(Assets::ParseGLTF(path, {.textureOptions = options.textureOptions}));
   return {std::move(path), std::move(asset)};
 }
 
@@ -95,29 +95,39 @@ SceneResource::BuildCatalog(const GLTFScene& scene, const SceneLoadOptions& opti
   auto catalog = std::make_shared<Catalog>();
   for (std::uint32_t i = 0; i < asset->images.size(); ++i)
     catalog->images.push_back(Image::FromGLTF(asset, i));
-  for (const auto& texture : asset->textures)
+  const auto createTexture = [&](const TextureAsset& texture, std::optional<TextureColorSpace> colorSpace)
   {
     const auto sampler = ReadTextureSampler(*asset, texture);
     const auto& image = asset->images.at(texture.image);
     if (const auto* file = std::get_if<std::filesystem::path>(&image.data))
-      catalog->textures.push_back(TextureResource::FromFile(*file, sampler));
-    else
-      catalog->textures.push_back(TextureResource(
-          GLTFEmbeddedTextureResource{scene.path, texture.image, sampler},
-          asset));
-  }
+      return TextureResource::FromFile(*file, sampler, {}, asset->textureOptions, colorSpace);
+    return TextureResource(
+        GLTFEmbeddedTextureResource{scene.path, texture.image, sampler, asset->textureOptions, colorSpace}, asset);
+  };
+  for (const auto& texture : asset->textures)
+    catalog->textures.push_back(createTexture(texture, texture.colorSpace));
   for (std::uint32_t i = 0; i < asset->primitives.size(); ++i)
   {
     const auto material = asset->primitives[i].material;
     if (material && *material >= asset->materials.size())
       throw std::out_of_range("glTF material index");
     if (!material && !catalog->defaultMaterial)
-      catalog->defaultMaterial = SceneMaterialImport::UnassignedMaterial();
+      catalog->defaultMaterial = SceneMaterialImport::UnassignedMaterial(!options.materialImporter);
     catalog->models.push_back(ModelResource::FromGLTF(asset, i));
   }
 
-  const auto descriptions = SceneMaterialImport::DescribeGLTFMaterials(
-      scene.path, *asset, catalog->textures);
+  std::map<std::pair<std::uint32_t, TextureColorSpace>, TextureHandle> texturesByColorSpace;
+  const auto resolveTexture = [&](std::uint32_t index, TextureColorSpace colorSpace)
+  {
+    const auto& texture = asset->textures.at(index);
+    if (!asset->textureOptions || texture.colorSpace == colorSpace)
+      return catalog->textures.at(index);
+    const auto key = std::pair(index, colorSpace);
+    if (const auto handle = texturesByColorSpace.find(key); handle != texturesByColorSpace.end())
+      return handle->second;
+    return texturesByColorSpace.emplace(key, createTexture(texture, colorSpace)).first->second;
+  };
+  const auto descriptions = SceneMaterialImport::DescribeGLTFMaterials(scene.path, *asset, resolveTexture);
   auto defaultImporter = [](const ImportedMaterialDescription& description)
   {
     return SceneMaterialImport::ImportDefault(description);
@@ -136,7 +146,7 @@ SceneResource::BuildCatalog(const GLTFScene& scene, const SceneLoadOptions& opti
 
 SceneResource SceneResource::FromGLTF(std::filesystem::path path, const SceneLoadOptions& options)
 {
-  auto source = LoadGLTFSource(std::move(path));
+  auto source = LoadGLTFSource(std::move(path), options);
   auto catalog = BuildCatalog(source, options);
   return SceneResource(std::make_shared<State>(State{
       ResourceDetail::nextID.fetch_add(1, std::memory_order_relaxed), 1,
@@ -147,7 +157,7 @@ void SceneResource::UpdateGLTF(std::filesystem::path path, const SceneLoadOption
 {
   if (m_state->revision == std::numeric_limits<std::uint64_t>::max())
     throw std::overflow_error("Scene resource revision exhausted");
-  auto source = LoadGLTFSource(std::move(path));
+  auto source = LoadGLTFSource(std::move(path), options);
   auto catalog = BuildCatalog(source, options);
   static_assert(std::is_nothrow_move_assignable_v<SceneSource>);
   m_state->source = std::move(source);

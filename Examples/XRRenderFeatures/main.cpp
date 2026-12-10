@@ -1,7 +1,9 @@
-#include <Lighthouse/Extended/EmbeddedResources.hpp>
-#include <Lighthouse/Extended/Rendering/Shaders/SlangCompiler.hpp>
+#include "Lighthouse/Engine/Assets/TextureLoading.hpp"
+#include "Lighthouse/Extended/Resources/SceneLoadOptions.hpp"
 #include <Lighthouse/Backends/IO/GLFW/GLFWBackend.hpp>
 #include <Lighthouse/Backends/IO/OpenXR/OpenXRBackend.hpp>
+#include <Lighthouse/Extended/EmbeddedResources.hpp>
+#include <Lighthouse/Extended/Rendering/Shaders/SlangCompiler.hpp>
 #ifdef LIGHTHOUSE_IMGUI
 #include <Lighthouse/Engine/Rendering/ImGuiRenderTargetView.hpp>
 #include <imgui.h>
@@ -9,10 +11,10 @@
 #include <Lighthouse/Engine/Rendering/RenderGraphComposer.hpp>
 #include <Lighthouse/Engine/Rendering/XRView.hpp>
 #include <Lighthouse/Extended/Core/ApplicationExtended.hpp>
-#include <Lighthouse/Extended/Rendering/Renderer.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Scene/SceneProvider.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Unlit/UnlitRenderFeature.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Wireframe/WireframeRenderFeature.hpp>
+#include <Lighthouse/Extended/Rendering/Renderer.hpp>
 #include <Lighthouse/Extended/Resources/Resource.hpp>
 #include <Lighthouse/Extended/World/Entity/MeshRender.hpp>
 #include <Lighthouse/Extended/World/Entity/Transform.hpp>
@@ -32,9 +34,9 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <iostream>
 #include <map>
 #include <optional>
-#include <iostream>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -48,9 +50,12 @@ constexpr float eyeHeight = 1.65f;
 class CardStencilView final : public IRenderView
 {
 public:
-  CardStencilView(XRView& xr, const RenderViewFamily& frame, const std::array<Mat4, 3>& cards,
+  CardStencilView(XRView& xr, const RenderViewFamily& frame,
+                  const std::array<Mat4, 3>& cards,
                   const std::optional<Mat4>* wrist)
-      : xr(xr), frame(frame), cards(cards), wrist(wrist) {}
+      : xr(xr), frame(frame), cards(cards), wrist(wrist)
+  {
+  }
 
   void BuildGraph(ViewBuildContext& context) override
   {
@@ -69,19 +74,25 @@ public:
     {
       const auto width = xr.Targets()[i].width;
       const auto height = xr.Targets()[i].height;
-      struct Pass { RenderGraphResource mask, scratch; };
+      struct Pass
+      {
+        RenderGraphResource mask, scratch;
+      };
       const auto& pass = context.graph.AddPass<Pass>(
           "Write card stencil IDs",
           [=](RenderGraph::Builder& builder, Pass& data)
           {
-            data.mask = builder.Write(builder.Create<RenderGraphImage>("Card stencil",
-                {width, height, stencilFormat, ImageUsage::DepthStencilAttachment}));
+            data.mask = builder.Write(builder.Create<RenderGraphImage>(
+                "Card stencil", {width, height, stencilFormat,
+                                 ImageUsage::DepthStencilAttachment}));
             // The OpenGL backend requires a color attachment for every pass.
-            data.scratch = builder.Write(builder.Create<RenderGraphImage>("Stencil scratch",
+            data.scratch = builder.Write(builder.Create<RenderGraphImage>(
+                "Stencil scratch",
                 {width, height, ImageFormat::R8, ImageUsage::ColorAttachment}));
           },
-          [this, draw, i, width, height](const Pass& data, FrameGraphPassResources& resources,
-                                        RenderGraphExecutePassContext& execute)
+          [this, draw, i, width, height](const Pass& data,
+                                         FrameGraphPassResources& resources,
+                                         RenderGraphExecutePassContext& execute)
           {
             if (!frame.active)
               return;
@@ -90,18 +101,25 @@ public:
             for (std::size_t card = 0; card < cards.size(); ++card)
               mvp[card] = frame.views[i].ViewProjection() * cards[card];
             mvp.back() = wrist && wrist->has_value()
-                ? frame.views[i].ViewProjection() * **wrist : Mat4(0);
+                             ? frame.views[i].ViewProjection() * **wrist
+                             : Mat4(0);
             auto mapped = draw->device.MapMemory(eye.matrices);
             std::memcpy(mapped.data(), mvp.data(), sizeof(mvp));
             draw->device.FlushMappedMemoryRange(eye.matrices, 0, sizeof(mvp));
             draw->device.UnmapMemory(eye.matrices);
 
-            const auto mask = resources.get<RenderGraphImage>(data.mask).viewHandle;
+            const auto mask =
+                resources.get<RenderGraphImage>(data.mask).viewHandle;
             auto& cmd = *execute.commandList;
-            cmd.BeginRendering({
-                .colorAttachment = resources.get<RenderGraphImage>(data.scratch).viewHandle,
-                .depthAttachment = mask, .clearColor = true, .clearDepth = true,
-                .width = width, .height = height, .stencilAttachment = mask});
+            cmd.BeginRendering(
+                {.colorAttachment =
+                     resources.get<RenderGraphImage>(data.scratch).viewHandle,
+                 .depthAttachment = mask,
+                 .clearColor = true,
+                 .clearDepth = true,
+                 .width = width,
+                 .height = height,
+                 .stencilAttachment = mask});
             cmd.BindPipeline(draw->maskPipeline);
             cmd.BindDescriptorSet(0, eye.maskSet);
             for (std::uint32_t card = 0; card < cards.size(); ++card)
@@ -117,52 +135,70 @@ public:
   }
 
   RenderGraphResource Composite(RenderGraph& graph, std::size_t eye,
-                                const RenderOutputTarget& background, RenderGraphResource overlay)
+                                const RenderOutputTarget& background,
+                                RenderGraphResource overlay)
   {
-    struct Pass { RenderGraphResource color, source, mask; };
-    return graph.AddPass<Pass>(
-        "Show wireframe through left card",
-        [&](RenderGraph::Builder& builder, Pass& data)
-        {
-          data.color = builder.Write(background.image);
-          data.source = builder.Read(overlay);
-          data.mask = builder.Read(stencil.at(eye));
-        },
-        [this, draw = gpu, eye, size = background.viewport](const Pass& data,
-            FrameGraphPassResources& resources, RenderGraphExecutePassContext& execute)
-        {
-          if (!frame.active)
-            return;
-          const auto mask = resources.get<RenderGraphImage>(data.mask).viewHandle;
-          const auto source = resources.get<RenderGraphImage>(data.source).viewHandle;
-          const DescriptorWrite texture{.binding = 1,
-              .resource = DescriptorImageInfo{source, draw->sampler}};
-          const auto set = draw->eyes[eye].compositeSet;
-          draw->device.UpdateDescriptorSet(set, std::span(&texture, 1));
-          auto& cmd = *execute.commandList;
-          const std::array barriers{
-              MemoryBarrierDesc{
-                  .srcStageMask = PipelineStage::ColorAttachmentOutput,
-                  .srcAccessMask = PipelineAccess::ColorAttachmentWrite,
-                  .dstStageMask = PipelineStage::ColorAttachmentOutput,
-                  .dstAccessMask = {PipelineAccess::ColorAttachmentRead, PipelineAccess::ColorAttachmentWrite}},
-              MemoryBarrierDesc{
-                  .srcStageMask = {PipelineStage::EarlyFragmentTests, PipelineStage::LateFragmentTests},
-                  .srcAccessMask = PipelineAccess::DepthStencilAttachmentWrite,
-                  .dstStageMask = {PipelineStage::EarlyFragmentTests, PipelineStage::LateFragmentTests},
-                  .dstAccessMask = PipelineAccess::DepthStencilAttachmentRead}};
-          cmd.PipelineBarrier({.memoryBarriers = barriers});
-          cmd.BeginRendering({
-              .colorAttachment = resources.get<RenderGraphImage>(data.color).viewHandle,
-              .depthAttachment = mask, .width = size.width, .height = size.height,
-              .stencilAttachment = mask});
-          cmd.BindPipeline(draw->compositePipeline);
-          cmd.BindDescriptorSet(0, set);
-          cmd.SetDrawIndex(0);
-          cmd.SetStencilReference(1);
-          cmd.Draw(PrimitiveTopology::TriangleList, 6, 0);
-          cmd.EndRendering();
-        }).color;
+    struct Pass
+    {
+      RenderGraphResource color, source, mask;
+    };
+    return graph
+        .AddPass<Pass>(
+            "Show wireframe through left card",
+            [&](RenderGraph::Builder& builder, Pass& data)
+            {
+              data.color = builder.Write(background.image);
+              data.source = builder.Read(overlay);
+              data.mask = builder.Read(stencil.at(eye));
+            },
+            [this, draw = gpu, eye, size = background.viewport](
+                const Pass& data, FrameGraphPassResources& resources,
+                RenderGraphExecutePassContext& execute)
+            {
+              if (!frame.active)
+                return;
+              const auto mask =
+                  resources.get<RenderGraphImage>(data.mask).viewHandle;
+              const auto source =
+                  resources.get<RenderGraphImage>(data.source).viewHandle;
+              const DescriptorWrite texture{
+                  .binding = 1,
+                  .resource = DescriptorImageInfo{source, draw->sampler}};
+              const auto set = draw->eyes[eye].compositeSet;
+              draw->device.UpdateDescriptorSet(set, std::span(&texture, 1));
+              auto& cmd = *execute.commandList;
+              const std::array barriers{
+                  MemoryBarrierDesc{
+                      .srcStageMask = PipelineStage::ColorAttachmentOutput,
+                      .srcAccessMask = PipelineAccess::ColorAttachmentWrite,
+                      .dstStageMask = PipelineStage::ColorAttachmentOutput,
+                      .dstAccessMask = {PipelineAccess::ColorAttachmentRead,
+                                        PipelineAccess::ColorAttachmentWrite}},
+                  MemoryBarrierDesc{
+                      .srcStageMask = {PipelineStage::EarlyFragmentTests,
+                                       PipelineStage::LateFragmentTests},
+                      .srcAccessMask =
+                          PipelineAccess::DepthStencilAttachmentWrite,
+                      .dstStageMask = {PipelineStage::EarlyFragmentTests,
+                                       PipelineStage::LateFragmentTests},
+                      .dstAccessMask =
+                          PipelineAccess::DepthStencilAttachmentRead}};
+              cmd.PipelineBarrier({.memoryBarriers = barriers});
+              cmd.BeginRendering(
+                  {.colorAttachment =
+                       resources.get<RenderGraphImage>(data.color).viewHandle,
+                   .depthAttachment = mask,
+                   .width = size.width,
+                   .height = size.height,
+                   .stencilAttachment = mask});
+              cmd.BindPipeline(draw->compositePipeline);
+              cmd.BindDescriptorSet(0, set);
+              cmd.SetDrawIndex(0);
+              cmd.SetStencilReference(1);
+              cmd.Draw(PrimitiveTopology::TriangleList, 6, 0);
+              cmd.EndRendering();
+            })
+        .color;
   }
 
 #ifdef LIGHTHOUSE_IMGUI
@@ -170,39 +206,53 @@ public:
                                       const RenderOutputTarget& background,
                                       RenderGraphResource timing)
   {
-    struct Pass { RenderGraphResource color, timing; };
-    return graph.AddPass<Pass>(
-        "Draw left wrist timing",
-        [&](RenderGraph::Builder& builder, Pass& data)
-        {
-          data.color = builder.Write(background.image);
-          data.timing = builder.Read(timing);
-        },
-        [this, draw = gpu, eye, size = background.viewport](const Pass& data,
-            FrameGraphPassResources& resources, RenderGraphExecutePassContext& execute)
-        {
-          if (!frame.active || !wrist->has_value())
-            return;
-          const auto image = resources.get<RenderGraphImage>(data.timing).viewHandle;
-          const DescriptorWrite texture{.binding = 1, .resource = DescriptorImageInfo{image, draw->sampler}};
-          const auto set = draw->eyes[eye].timingSet;
-          draw->device.UpdateDescriptorSet(set, std::span(&texture, 1));
+    struct Pass
+    {
+      RenderGraphResource color, timing;
+    };
+    return graph
+        .AddPass<Pass>(
+            "Draw left wrist timing",
+            [&](RenderGraph::Builder& builder, Pass& data)
+            {
+              data.color = builder.Write(background.image);
+              data.timing = builder.Read(timing);
+            },
+            [this, draw = gpu, eye, size = background.viewport](
+                const Pass& data, FrameGraphPassResources& resources,
+                RenderGraphExecutePassContext& execute)
+            {
+              if (!frame.active || !wrist->has_value())
+                return;
+              const auto image =
+                  resources.get<RenderGraphImage>(data.timing).viewHandle;
+              const DescriptorWrite texture{
+                  .binding = 1,
+                  .resource = DescriptorImageInfo{image, draw->sampler}};
+              const auto set = draw->eyes[eye].timingSet;
+              draw->device.UpdateDescriptorSet(set, std::span(&texture, 1));
 
-          auto& cmd = *execute.commandList;
-          cmd.PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{
-              .srcStageMask = PipelineStage::ColorAttachmentOutput,
-              .srcAccessMask = PipelineAccess::ColorAttachmentWrite,
-              .dstStageMask = PipelineStage::ColorAttachmentOutput,
-              .dstAccessMask = {PipelineAccess::ColorAttachmentRead, PipelineAccess::ColorAttachmentWrite}}}});
-          cmd.BeginRendering({
-              .colorAttachment = resources.get<RenderGraphImage>(data.color).viewHandle,
-              .width = size.width, .height = size.height});
-          cmd.BindPipeline(draw->timingPipeline);
-          cmd.BindDescriptorSet(0, set);
-          cmd.SetDrawIndex(static_cast<std::uint32_t>(cards.size()));
-          cmd.Draw(PrimitiveTopology::TriangleList, 6, 0);
-          cmd.EndRendering();
-        }).color;
+              auto& cmd = *execute.commandList;
+              cmd.PipelineBarrier(
+                  {.memoryBarriers = std::array{MemoryBarrierDesc{
+                       .srcStageMask = PipelineStage::ColorAttachmentOutput,
+                       .srcAccessMask = PipelineAccess::ColorAttachmentWrite,
+                       .dstStageMask = PipelineStage::ColorAttachmentOutput,
+                       .dstAccessMask = {
+                           PipelineAccess::ColorAttachmentRead,
+                           PipelineAccess::ColorAttachmentWrite}}}});
+              cmd.BeginRendering(
+                  {.colorAttachment =
+                       resources.get<RenderGraphImage>(data.color).viewHandle,
+                   .width = size.width,
+                   .height = size.height});
+              cmd.BindPipeline(draw->timingPipeline);
+              cmd.BindDescriptorSet(0, set);
+              cmd.SetDrawIndex(static_cast<std::uint32_t>(cards.size()));
+              cmd.Draw(PrimitiveTopology::TriangleList, 6, 0);
+              cmd.EndRendering();
+            })
+        .color;
   }
 #endif
 
@@ -224,34 +274,52 @@ private:
     {
       for (const auto& eye : eyes)
       {
-        if (eye.maskSet) device.DestroyDescriptorSet(eye.maskSet);
-        if (eye.compositeSet) device.DestroyDescriptorSet(eye.compositeSet);
+        if (eye.maskSet)
+          device.DestroyDescriptorSet(eye.maskSet);
+        if (eye.compositeSet)
+          device.DestroyDescriptorSet(eye.compositeSet);
 #ifdef LIGHTHOUSE_IMGUI
-        if (eye.timingSet) device.DestroyDescriptorSet(eye.timingSet);
+        if (eye.timingSet)
+          device.DestroyDescriptorSet(eye.timingSet);
 #endif
-        if (eye.matrices) device.DestroyBuffer(eye.matrices);
+        if (eye.matrices)
+          device.DestroyBuffer(eye.matrices);
       }
-      if (maskPipeline) device.DestroyPipeline(maskPipeline);
-      if (compositePipeline) device.DestroyPipeline(compositePipeline);
+      if (maskPipeline)
+        device.DestroyPipeline(maskPipeline);
+      if (compositePipeline)
+        device.DestroyPipeline(compositePipeline);
 #ifdef LIGHTHOUSE_IMGUI
-      if (timingPipeline) device.DestroyPipeline(timingPipeline);
-      if (timingVertex) device.DestroyModule(timingVertex);
-      if (timingFragment) device.DestroyModule(timingFragment);
+      if (timingPipeline)
+        device.DestroyPipeline(timingPipeline);
+      if (timingVertex)
+        device.DestroyModule(timingVertex);
+      if (timingFragment)
+        device.DestroyModule(timingFragment);
 #endif
-      if (maskLayout) device.DestroyPipelineLayout(maskLayout);
-      if (compositeLayout) device.DestroyPipelineLayout(compositeLayout);
-      if (maskSetLayout) device.DestroyDescriptorSetLayout(maskSetLayout);
-      if (compositeSetLayout) device.DestroyDescriptorSetLayout(compositeSetLayout);
-      if (sampler) device.DestroySampler(sampler);
-      if (vertex) device.DestroyModule(vertex);
-      if (maskFragment) device.DestroyModule(maskFragment);
-      if (compositeFragment) device.DestroyModule(compositeFragment);
+      if (maskLayout)
+        device.DestroyPipelineLayout(maskLayout);
+      if (compositeLayout)
+        device.DestroyPipelineLayout(compositeLayout);
+      if (maskSetLayout)
+        device.DestroyDescriptorSetLayout(maskSetLayout);
+      if (compositeSetLayout)
+        device.DestroyDescriptorSetLayout(compositeSetLayout);
+      if (sampler)
+        device.DestroySampler(sampler);
+      if (vertex)
+        device.DestroyModule(vertex);
+      if (maskFragment)
+        device.DestroyModule(maskFragment);
+      if (compositeFragment)
+        device.DestroyModule(compositeFragment);
     }
 
     void Initialize(std::size_t eyeCount, [[maybe_unused]] bool showTiming)
     {
       const Extended::SlangSource source{
-          "xr_card_composite", ExtendedEmbedded::ReadText("examples/xr/Composite.slang")};
+          "xr_card_composite",
+          ExtendedEmbedded::ReadText("examples/xr/Composite.slang")};
       vertex = device.CreateShaderModule(
           Extended::CompileSlang(source, ShaderStage::Vertex, "CardVS"));
       maskFragment = device.CreateShaderModule(
@@ -259,24 +327,39 @@ private:
       compositeFragment = device.CreateShaderModule(
           Extended::CompileSlang(source, ShaderStage::Fragment, "CompositePS"));
 
-      const auto matrices = DescriptorBindingDesc{
-          .binding = 0, .type = DescriptorType::UniformBuffer, .stages = ShaderStageFlags::Vertex};
-      maskSetLayout = device.CreateDescriptorSetLayout({.bindings = {matrices}});
-      compositeSetLayout = device.CreateDescriptorSetLayout({.bindings = {
-          matrices,
-          {.binding = 1, .type = DescriptorType::CombinedImageSampler, .stages = ShaderStageFlags::Fragment}}});
-      maskLayout = device.CreatePipelineLayout({.sets = {maskSetLayout}, .drawIndex = true});
-      compositeLayout = device.CreatePipelineLayout({.sets = {compositeSetLayout}, .drawIndex = true});
-      maskPipeline = device.CreatePipeline({
-          .vertexShader = vertex, .fragmentShader = maskFragment,
-          .colorFormats = {ImageFormat::R8},
-          .depthFormat = stencilFormat, .stencilFormat = stencilFormat, .layout = maskLayout,
-          .depthStencil = {.depthTest = true, .depthWrite = true, .stencil = StencilMode::Write}});
-      compositePipeline = device.CreatePipeline({
-          .vertexShader = vertex, .fragmentShader = compositeFragment,
-          .colorFormats = {ImageFormat::RGBA8Srgb},
-          .depthFormat = stencilFormat, .stencilFormat = stencilFormat, .layout = compositeLayout,
-          .depthStencil = {.stencil = StencilMode::Equal}});
+      const auto matrices =
+          DescriptorBindingDesc{.binding = 0,
+                                .type = DescriptorType::UniformBuffer,
+                                .stages = ShaderStageFlags::Vertex};
+      maskSetLayout =
+          device.CreateDescriptorSetLayout({.bindings = {matrices}});
+      compositeSetLayout = device.CreateDescriptorSetLayout(
+          {.bindings = {matrices,
+                        {.binding = 1,
+                         .type = DescriptorType::CombinedImageSampler,
+                         .stages = ShaderStageFlags::Fragment}}});
+      maskLayout = device.CreatePipelineLayout(
+          {.sets = {maskSetLayout}, .drawIndex = true});
+      compositeLayout = device.CreatePipelineLayout(
+          {.sets = {compositeSetLayout}, .drawIndex = true});
+      maskPipeline = device.CreatePipeline(
+          {.vertexShader = vertex,
+           .fragmentShader = maskFragment,
+           .colorFormats = {ImageFormat::R8},
+           .depthFormat = stencilFormat,
+           .stencilFormat = stencilFormat,
+           .layout = maskLayout,
+           .depthStencil = {.depthTest = true,
+                            .depthWrite = true,
+                            .stencil = StencilMode::Write}});
+      compositePipeline = device.CreatePipeline(
+          {.vertexShader = vertex,
+           .fragmentShader = compositeFragment,
+           .colorFormats = {ImageFormat::RGBA8Srgb},
+           .depthFormat = stencilFormat,
+           .stencilFormat = stencilFormat,
+           .layout = compositeLayout,
+           .depthStencil = {.stencil = StencilMode::Equal}});
 #ifdef LIGHTHOUSE_IMGUI
       if (showTiming)
       {
@@ -286,31 +369,39 @@ private:
         flipTimingUV = dynamic_cast<VulkanRenderDevice*>(&device) != nullptr;
 #endif
         timingVertex = device.CreateShaderModule(Extended::CompileSlang(
-            source, ShaderStage::Vertex, flipTimingUV ? "TimingVSVulkan" : "TimingVSOpenGL"));
+            source, ShaderStage::Vertex,
+            flipTimingUV ? "TimingVSVulkan" : "TimingVSOpenGL"));
         timingFragment = device.CreateShaderModule(
             Extended::CompileSlang(source, ShaderStage::Fragment, "TimingPS"));
-        timingPipeline = device.CreatePipeline({
-            .vertexShader = timingVertex, .fragmentShader = timingFragment,
-            .colorFormats = {ImageFormat::RGBA8Srgb}, .layout = compositeLayout});
+        timingPipeline =
+            device.CreatePipeline({.vertexShader = timingVertex,
+                                   .fragmentShader = timingFragment,
+                                   .colorFormats = {ImageFormat::RGBA8Srgb},
+                                   .layout = compositeLayout});
       }
 #endif
       sampler = device.CreateSampler({});
       eyes.resize(eyeCount);
       for (auto& eye : eyes)
       {
-        eye.matrices = device.CreateBuffer({
-            .size = sizeof(Mat4) * 4, .usage = BufferUsage::Uniform,
-            .memory = {.requiredAccess = MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
+        eye.matrices = device.CreateBuffer(
+            {.size = sizeof(Mat4) * 4,
+             .usage = BufferUsage::Uniform,
+             .memory = {.requiredAccess =
+                            MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
         eye.maskSet = device.CreateDescriptorSet({maskSetLayout});
         eye.compositeSet = device.CreateDescriptorSet({compositeSetLayout});
-        const DescriptorWrite matricesWrite{.resource = DescriptorBufferInfo{eye.matrices}};
+        const DescriptorWrite matricesWrite{
+            .resource = DescriptorBufferInfo{eye.matrices}};
         device.UpdateDescriptorSet(eye.maskSet, std::span(&matricesWrite, 1));
-        device.UpdateDescriptorSet(eye.compositeSet, std::span(&matricesWrite, 1));
+        device.UpdateDescriptorSet(eye.compositeSet,
+                                   std::span(&matricesWrite, 1));
 #ifdef LIGHTHOUSE_IMGUI
         if (showTiming)
         {
           eye.timingSet = device.CreateDescriptorSet({compositeSetLayout});
-          device.UpdateDescriptorSet(eye.timingSet, std::span(&matricesWrite, 1));
+          device.UpdateDescriptorSet(eye.timingSet,
+                                     std::span(&matricesWrite, 1));
         }
 #endif
       }
@@ -337,7 +428,8 @@ private:
   std::vector<RenderGraphResource> stencil;
 };
 
-// The example's interaction meshes are fixed. Only their transform data changes.
+// The example's interaction meshes are fixed. Only their transform data
+// changes.
 class TrackedObjectsView final : public IMeshView
 {
 public:
@@ -361,8 +453,10 @@ public:
     const auto pages = geometry.BuildGraph(graph);
     if (pages.empty())
       return {};
-    if (pages.size() != 1 || pages.front().instanceCount != pages.front().draws.size())
-      throw std::logic_error("Tracked objects require a single mesh page with one instance per draw");
+    if (pages.size() != 1 ||
+        pages.front().instanceCount != pages.front().draws.size())
+      throw std::logic_error("Tracked objects require a single mesh page with "
+                             "one instance per draw");
 
     page = pages.front();
     if (!buffer)
@@ -375,24 +469,31 @@ public:
         if (mesh.visible && mesh.mesh)
         {
           // Each marker and card has a material handle unique to that object.
-          if (!mesh.material || !entityByMaterial.emplace(mesh.material.GetID(), entity).second)
-            throw std::logic_error("Each tracked object requires a unique material handle");
+          if (!mesh.material ||
+              !entityByMaterial.emplace(mesh.material.GetID(), entity).second)
+            throw std::logic_error(
+                "Each tracked object requires a unique material handle");
           if (registry.get<Transform>(entity).HasParent())
-            throw std::logic_error("Tracked objects require world-space transforms");
+            throw std::logic_error(
+                "Tracked objects require world-space transforms");
         }
       }
       for (const auto& draw : page.draws)
         entities.push_back(entityByMaterial.at(draw.material.GetID()));
       matrices.resize(entities.size());
       const auto data = GatherTransforms();
-      buffer = device->CreateBuffer({
-          .size = data.size(), .usage = BufferUsage::Storage, .initialData = data,
-          .memory = {.requiredAccess = MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
+      buffer = device->CreateBuffer(
+          {.size = data.size(),
+           .usage = BufferUsage::Storage,
+           .initialData = data,
+           .memory = {.requiredAccess =
+                          MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
     }
 
     // SceneMeshView's instance record indexes its transform by draw order.
     // Keep the original geometry and instance table, backed by writable poses.
-    page.transforms = graph.Import("Tracked object transforms",
+    page.transforms = graph.Import(
+        "Tracked object transforms",
         ImportedRenderGraphBuffer::Desc{.size = matrices.size() * sizeof(Mat4),
                                         .usage = BufferUsage::Storage},
         ImportedRenderGraphBuffer{buffer});
@@ -440,20 +541,24 @@ class XRRenderFeatures final : public IApplicationExtended
   };
 
 #ifdef LIGHTHOUSE_IMGUI
-  void UpdateWristPanel(const XRView& xr, std::span<const XRProjectionView> eyes)
+  void UpdateWristPanel(const XRView& xr,
+                        std::span<const XRProjectionView> eyes)
   {
     wristPose.reset();
     if (eyes.empty() || !hands[0].grip->IsActive())
       return;
     const auto& grip = hands[0].grip->GetPose();
     if (!grip.positionValid || !grip.orientationValid ||
-        grip.timestamp != xr.PredictedDisplayTime() || grip.space != xr.ReferenceSpace())
+        grip.timestamp != xr.PredictedDisplayTime() ||
+        grip.space != xr.ReferenceSpace())
       return;
 
     const auto& eye = eyes.front().projection.pose;
-    const Vec3 head = (eye.position + eyes.back().projection.pose.position) * 0.5f;
+    const Vec3 head =
+        (eye.position + eyes.back().projection.pose.position) * 0.5f;
     // The grip pose puts the panel just behind and above the controller.
-    const Vec3 center = grip.position + grip.orientation * Vec3(0, 0.055f, 0.08f);
+    const Vec3 center =
+        grip.position + grip.orientation * Vec3(0, 0.055f, 0.08f);
     const Vec3 toHead = head - center;
     if (glm::dot(toHead, toHead) < 0.01f)
       return;
@@ -477,7 +582,8 @@ class XRRenderFeatures final : public IApplicationExtended
     ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {20, 14});
     ImGui::Begin("Wrist timing", nullptr,
-        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings);
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                     ImGuiWindowFlags_NoSavedSettings);
     ImGui::SetWindowFontScale(1.8f);
     ImGui::TextUnformatted("XR Frame Timing");
     ImGui::Separator();
@@ -487,7 +593,8 @@ class XRRenderFeatures final : public IApplicationExtended
       ImGui::TextUnformatted("-- FPS");
     ImGui::Text("Frame interval   %.2f ms", frameMs);
     ImGui::Text("Render call      %.2f ms", renderMs);
-    const std::chrono::duration<float, std::milli> period = xr.PredictedDisplayPeriod();
+    const std::chrono::duration<float, std::milli> period =
+        xr.PredictedDisplayPeriod();
     if (period.count() > 0)
       ImGui::Text("XR display       %.2f ms", period.count());
     ImGui::End();
@@ -503,14 +610,17 @@ class XRRenderFeatures final : public IApplicationExtended
   void CreateInteractionEntities()
   {
     Mesh3D cube;
-    for (const auto& position : std::array<Vec3, 8>{
-             Vec3{-.5f, -.5f, -.5f}, { .5f, -.5f, -.5f},
-             { .5f,  .5f, -.5f}, {-.5f,  .5f, -.5f},
-             {-.5f, -.5f,  .5f}, { .5f, -.5f,  .5f},
-             { .5f,  .5f,  .5f}, {-.5f,  .5f,  .5f}})
+    for (const auto& position : std::array<Vec3, 8>{Vec3{-.5f, -.5f, -.5f},
+                                                    {.5f, -.5f, -.5f},
+                                                    {.5f, .5f, -.5f},
+                                                    {-.5f, .5f, -.5f},
+                                                    {-.5f, -.5f, .5f},
+                                                    {.5f, -.5f, .5f},
+                                                    {.5f, .5f, .5f},
+                                                    {-.5f, .5f, .5f}})
       cube.vertices.push_back({.position = position});
-    cube.indices = {0,2,1, 0,3,2, 4,5,6, 4,6,7, 0,1,5, 0,5,4,
-                    1,2,6, 1,6,5, 2,3,7, 2,7,6, 3,0,4, 3,4,7};
+    cube.indices = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
+                    1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7};
     const auto cubeModel = ModelResource::FromData(std::move(cube));
     hands[0].marker = Add("Left controller", cubeModel, {40, 170, 255});
     hands[1].marker = Add("Right controller", cubeModel, {255, 155, 50});
@@ -519,9 +629,9 @@ class XRRenderFeatures final : public IApplicationExtended
 
     Mesh3D rectangle;
     rectangle.vertices = {{.position = {-.5f, -.5f, 0}},
-                          {.position = { .5f, -.5f, 0}},
-                          {.position = { .5f,  .5f, 0}},
-                          {.position = {-.5f,  .5f, 0}}};
+                          {.position = {.5f, -.5f, 0}},
+                          {.position = {.5f, .5f, 0}},
+                          {.position = {-.5f, .5f, 0}}};
     rectangle.indices = {0, 1, 2, 0, 2, 3};
     const auto panel = ModelResource::FromData(std::move(rectangle));
     panels = {Add("Left panel", panel, {236, 74, 95}),
@@ -531,7 +641,8 @@ class XRRenderFeatures final : public IApplicationExtended
       entity.Get<Transform>().SetScale(Vec3(0));
   }
 
-  void UpdateInteraction(const XRView& xr, std::span<const XRProjectionView> eyes)
+  void UpdateInteraction(const XRView& xr,
+                         std::span<const XRProjectionView> eyes)
   {
     if (!placed)
       PlacePanels(eyes);
@@ -539,7 +650,8 @@ class XRRenderFeatures final : public IApplicationExtended
     const auto current = [&](const InputPose& pose)
     {
       return pose.positionValid && pose.orientationValid &&
-             pose.timestamp == xr.PredictedDisplayTime() && pose.space == xr.ReferenceSpace();
+             pose.timestamp == xr.PredictedDisplayTime() &&
+             pose.space == xr.ReferenceSpace();
     };
     for (auto& hand : hands)
     {
@@ -564,8 +676,8 @@ class XRRenderFeatures final : public IApplicationExtended
         marker.SetRot(grip.orientation);
         marker.SetScale(Vec3(0.075f));
       }
-      const Mat4 gripMatrix = glm::translate(Mat4(1), position) *
-                              glm::mat4_cast(grip.orientation);
+      const Mat4 gripMatrix =
+          glm::translate(Mat4(1), position) * glm::mat4_cast(grip.orientation);
 
       if (!pressed)
         hand.held.reset();
@@ -589,15 +701,18 @@ class XRRenderFeatures final : public IApplicationExtended
     }
   }
 
-  Entity Add(const char* name, ModelHandle model, std::array<unsigned char, 3> color)
+  Entity Add(const char* name, ModelHandle model,
+             std::array<unsigned char, 3> color)
   {
     const auto toLinear = [](unsigned char channel)
     {
       const float srgb = channel / 255.f;
-      return srgb <= 0.04045f ? srgb / 12.92f : std::pow((srgb + 0.055f) / 1.055f, 2.4f);
+      return srgb <= 0.04045f ? srgb / 12.92f
+                              : std::pow((srgb + 0.055f) / 1.055f, 2.4f);
     };
-    auto material = MaterialResource::FromData({
-        .baseColorFactor = {toLinear(color[0]), toLinear(color[1]), toLinear(color[2]), 1.f}});
+    auto material = MaterialResource::FromData(
+        {.baseColorFactor = {toLinear(color[0]), toLinear(color[1]),
+                             toLinear(color[2]), 1.f}});
     auto entity = objects.CreateEntity(name);
     entity.Add<Transform>();
     entity.Add<MeshRender>(std::move(model), std::move(material));
@@ -607,18 +722,21 @@ class XRRenderFeatures final : public IApplicationExtended
   void PlacePanels(std::span<const XRProjectionView> eyes)
   {
     const auto& head = eyes.front().projection.pose;
-    const Vec3 position = (head.position + eyes.back().projection.pose.position) * 0.5f;
+    const Vec3 position =
+        (head.position + eyes.back().projection.pose.position) * 0.5f;
     Vec3 forward = head.orientation * Vec3(0, 0, -1);
     forward.y = 0;
-    forward = glm::dot(forward, forward) > 0.0001f ? glm::normalize(forward) : Vec3(0, 0, -1);
+    forward = glm::dot(forward, forward) > 0.0001f ? glm::normalize(forward)
+                                                   : Vec3(0, 0, -1);
     const Vec3 right = glm::cross(forward, Vec3(0, 1, 0));
     for (std::size_t i = 0; i < panels.size(); ++i)
     {
       const auto center = position + Vec3(0, eyeHeight - 0.22f, 0) +
-                          forward * 0.8f + right * (static_cast<float>(i) - 1) * 0.4f;
+                          forward * 0.8f +
+                          right * (static_cast<float>(i) - 1) * 0.4f;
       panels[i].Get<Transform>().SetMatrix(
-          Mat4(Vec4(right * 0.32f, 0), Vec4(0, 0.23f, 0, 0),
-               Vec4(-forward, 0), Vec4(center, 1)));
+          Mat4(Vec4(right * 0.32f, 0), Vec4(0, 0.23f, 0, 0), Vec4(-forward, 0),
+               Vec4(center, 1)));
     }
     placed = true;
   }
@@ -684,9 +802,11 @@ class XRRenderFeatures final : public IApplicationExtended
     const auto& system = display->SystemInfo();
     std::cout << "Runtime: " << system.runtimeName
               << "\nSystem: " << system.systemName
-              << "\nOrientation tracking: " << std::boolalpha << system.orientationTracking
+              << "\nOrientation tracking: " << std::boolalpha
+              << system.orientationTracking
               << "\nPosition tracking: " << system.positionTracking
-              << "\nMax swapchain: " << system.maxSwapchainWidth << 'x' << system.maxSwapchainHeight
+              << "\nMax swapchain: " << system.maxSwapchainWidth << 'x'
+              << system.maxSwapchainHeight
               << "\nMax layers: " << system.maxLayerCount << '\n';
 
     auto& composer = GetComposer();
@@ -695,16 +815,25 @@ class XRRenderFeatures final : public IApplicationExtended
       std::cout << "XR target: " << target.width << 'x' << target.height
                 << ", format " << static_cast<int>(target.format) << '\n';
 
-    auto* xr = composer.GetView<XRView>(composer.CreateView<XRView>(std::move(session)));
+    auto* xr = composer.GetView<XRView>(
+        composer.CreateView<XRView>(std::move(session)));
     auto* window = composer.GetView<WindowView>(
         composer.CreateWindowView({.title = "XRRenderFeatures"}));
-    auto scene = Resource::LoadScene(
-        std::filesystem::path(LIGHTHOUSE_XR_RENDER_FEATURE_ASSET_ROOT) / "Sponza" / "Sponza.gltf")
-                     .GetDefaultScene();
+     /* auto scene = Resource::LoadScene(
+         std::filesystem::path(LIGHTHOUSE_XR_RENDER_FEATURE_ASSET_ROOT) /
+       "Sponza" / "Sponza.gltf") .GetDefaultScene();  */
+
+     auto scene =
+        Resource::LoadScene(
+            "/home/camila/Downloads/main_sponza/NewSponza_Main_glTF_003.gltf",
+            SceneLoadOptions{.materialImporter = SceneMaterialImport::ImportUnlit,
+                             .textureOptions = TextureLoadOptions{.maxResolution = 512}})
+            .GetDefaultScene(); 
 
     auto origin = scene.CreateEntity("Courtyard origin");
     auto& root = origin.Add<Transform>();
-    // Center of the courtyard opening at floor height, after the glTF node scale.
+    // Center of the courtyard opening at floor height, after the glTF node
+    // scale.
     root.SetPos({0.520f, 0.020f, 0.285f});
     auto transforms = scene.Registry().view<Transform>();
     for (auto entity : transforms)
@@ -730,12 +859,15 @@ class XRRenderFeatures final : public IApplicationExtended
       auto& hand = hands[i];
       hand.grip = input->AddAction(side + "grip", InputActionType::Pose);
       hand.aim = input->AddAction(side + "aim", InputActionType::Pose);
-      hand.trigger = input->AddAction(side + "trigger", InputActionType::Axis1D);
+      hand.trigger =
+          input->AddAction(side + "trigger", InputActionType::Axis1D);
       if (controllers[i])
       {
-        hand.grip->Bind(controllers[i], InputControl::Pose(XRControl::GripPose));
+        hand.grip->Bind(controllers[i],
+                        InputControl::Pose(XRControl::GripPose));
         hand.aim->Bind(controllers[i], InputControl::Pose(XRControl::AimPose));
-        hand.trigger->Bind(controllers[i], InputControl::Axis(XRControl::Trigger));
+        hand.trigger->Bind(controllers[i],
+                           InputControl::Axis(XRControl::Trigger));
       }
     }
     input->SetEnabled(true);
@@ -745,43 +877,50 @@ class XRRenderFeatures final : public IApplicationExtended
     wireframe.SetRenderFeature<WireframeRenderFeature>(std::move(wireProvider));
     unlit.SetRenderFeature<UnlitRenderFeature>(std::move(unlitProvider));
 
-    wireframe.SetViewFamily([this, xr]
-    {
-      RenderViewFamily family;
-      family.grouping = RenderViewGrouping::Stereo;
-      const auto targets = xr->Targets();
-      const auto projections = xr->GetProjectionViews();
-      family.active = !projections.empty() && projections.size() == targets.size();
-      if (family.active)
-      {
-        GetInputSystem().Update();
-        UpdateInteraction(*xr, projections);
-        // PrepareFrame runs after the composer retires the previous frame.
-        interactionMeshes->UpdateTransforms();
-        for (std::size_t i = 0; i < panels.size(); ++i)
-          cardTransforms[i] = panels[i].Get<Transform>().GetMatrix();
-      }
-#ifdef LIGHTHOUSE_IMGUI
-      UpdateWristPanel(*xr, family.active ? projections : std::span<const XRProjectionView>{});
-#endif
-      for (std::size_t i = 0; i < targets.size(); ++i)
-      {
-        RenderViewData view{
-            .id = i + 1,
-            .resolution = {targets[i].width, targets[i].height},
-            .role = i == 0 ? RenderViewRole::LeftEye : RenderViewRole::RightEye};
-        if (family.active)
+    wireframe.SetViewFamily(
+        [this, xr]
         {
-          const auto& eye = projections[i].projection;
-          // OpenXR LOCAL starts at head height. Place it above the courtyard floor.
-          view.view = eye.GetViewMatrix() * glm::translate(Mat4(1), Vec3(0, -eyeHeight, 0));
-          view.projection = eye.GetProjectionMatrix(0.05f, 100.f);
-        }
-        family.views.push_back(view);
-      }
-      frameViews = std::move(family);
-      return frameViews;
-    });
+          RenderViewFamily family;
+          family.grouping = RenderViewGrouping::Stereo;
+          const auto targets = xr->Targets();
+          const auto projections = xr->GetProjectionViews();
+          family.active =
+              !projections.empty() && projections.size() == targets.size();
+          if (family.active)
+          {
+            GetInputSystem().Update();
+            UpdateInteraction(*xr, projections);
+            // PrepareFrame runs after the composer retires the previous frame.
+            interactionMeshes->UpdateTransforms();
+            for (std::size_t i = 0; i < panels.size(); ++i)
+              cardTransforms[i] = panels[i].Get<Transform>().GetMatrix();
+          }
+#ifdef LIGHTHOUSE_IMGUI
+          UpdateWristPanel(*xr, family.active
+                                    ? projections
+                                    : std::span<const XRProjectionView>{});
+#endif
+          for (std::size_t i = 0; i < targets.size(); ++i)
+          {
+            RenderViewData view{
+                .id = i + 1,
+                .resolution = {targets[i].width, targets[i].height},
+                .role = i == 0 ? RenderViewRole::LeftEye
+                               : RenderViewRole::RightEye};
+            if (family.active)
+            {
+              const auto& eye = projections[i].projection;
+              // OpenXR LOCAL starts at head height. Place it above the
+              // courtyard floor.
+              view.view = eye.GetViewMatrix() *
+                          glm::translate(Mat4(1), Vec3(0, -eyeHeight, 0));
+              view.projection = eye.GetProjectionMatrix(0.05f, 100.f);
+            }
+            family.views.push_back(view);
+          }
+          frameViews = std::move(family);
+          return frameViews;
+        });
     unlit.SetViewFamily([this] { return frameViews; });
     const std::optional<Mat4>* wrist = nullptr;
 #ifdef LIGHTHOUSE_IMGUI
@@ -790,78 +929,93 @@ class XRRenderFeatures final : public IApplicationExtended
     {
       timing = composer.GetView<ImGuiRenderTargetView>(
           composer.CreateView<ImGuiRenderTargetView>(
-              ImGuiRenderTargetDesc{.resolution = {512, 232}}, [this, xr] { DrawWristTiming(*xr); }));
+              ImGuiRenderTargetDesc{.resolution = {512, 232}},
+              [this, xr] { DrawWristTiming(*xr); }));
       wrist = &wristPose;
     }
 #endif
-    auto* masks = composer.GetView<CardStencilView>(
-        composer.CreateView<CardStencilView>(*xr, frameViews, cardTransforms, wrist));
+    auto* masks =
+        composer.GetView<CardStencilView>(composer.CreateView<CardStencilView>(
+            *xr, frameViews, cardTransforms, wrist));
 
-    composer.AddLambdaTechnique([xr, window, masks, &wireframe, &unlit
+    composer.AddLambdaTechnique(
+        [xr, window, masks, &wireframe, &unlit
 #ifdef LIGHTHOUSE_IMGUI
-                                , timing
+         ,
+         timing
 #endif
-                               ](TechniqueBuildContext& context)
-    {
-      auto colors = unlit.GetResult().outputs.at(UnlitRenderFeature::ColorOutput);
-      const auto& wireColors = wireframe.GetResult().outputs.at(WireframeRenderFeature::ColorOutput);
-      for (std::size_t i = 0; i < colors.size(); ++i)
-      {
-        colors[i].image = masks->Composite(context.graph, i, colors[i], wireColors[i].image);
+    ](TechniqueBuildContext& context)
+        {
+          auto colors =
+              unlit.GetResult().outputs.at(UnlitRenderFeature::ColorOutput);
+          const auto& wireColors = wireframe.GetResult().outputs.at(
+              WireframeRenderFeature::ColorOutput);
+          for (std::size_t i = 0; i < colors.size(); ++i)
+          {
+            colors[i].image = masks->Composite(context.graph, i, colors[i],
+                                               wireColors[i].image);
 #ifdef LIGHTHOUSE_IMGUI
-        if (timing)
-          colors[i].image = masks->CompositeTiming(context.graph, i, colors[i], timing->GetRenderTarget());
+            if (timing)
+              colors[i].image = masks->CompositeTiming(
+                  context.graph, i, colors[i], timing->GetRenderTarget());
 #endif
-      }
-      struct Pass
-      {
-        std::vector<RenderOutputTarget> colors;
-        std::vector<RenderGraphResource> eyes;
-        RenderGraphResource window;
-      };
-      context.graph.AddPass<Pass>(
-          "Blit composited scene to XR and window",
-          [&](RenderGraph::Builder& builder, Pass& pass)
+          }
+          struct Pass
           {
-            pass.colors = colors;
-            for (auto& color : pass.colors)
-              color.image = builder.Read(color.image);
-            for (auto eye : xr->TargetResources())
-              pass.eyes.push_back(builder.Write(eye));
-            pass.window = builder.Write(window->GetAcquiredImageAsRGResource());
-            builder.SetSideEffect();
-          },
-          [window](const Pass& pass, FrameGraphPassResources& resources,
-                   RenderGraphExecutePassContext& execute)
-          {
-            const auto blit = [&](const RenderOutputTarget& color,
-                                  RenderGraphResource target, UVec2 size)
-            {
-              const auto& dst = resources.get<ImportedOutputImage>(target);
-              if (!dst.currentImage || !size.x || !size.y)
-                return;
-              const auto& src = resources.get<RenderGraphImage>(color.image);
-              auto& commands = *execute.commandList;
-              TransitionImage(commands, src.handle, src.layout, ImageLayout::TransferSource,
-                              src.subresource);
-              TransitionImage(commands, dst.currentImage, dst.layout,
-                              ImageLayout::TransferDestination);
-              commands.BlitImage(src.handle, dst.currentImage,
-                  {.srcOffsets = {UVec3(0), UVec3(color.viewport.width, color.viewport.height, 1)},
-                   .dstOffsets = {UVec3(0), UVec3(size, 1)}},
-                  ImageFilter::Nearest);
-            };
+            std::vector<RenderOutputTarget> colors;
+            std::vector<RenderGraphResource> eyes;
+            RenderGraphResource window;
+          };
+          context.graph.AddPass<Pass>(
+              "Blit composited scene to XR and window",
+              [&](RenderGraph::Builder& builder, Pass& pass)
+              {
+                pass.colors = colors;
+                for (auto& color : pass.colors)
+                  color.image = builder.Read(color.image);
+                for (auto eye : xr->TargetResources())
+                  pass.eyes.push_back(builder.Write(eye));
+                pass.window =
+                    builder.Write(window->GetAcquiredImageAsRGResource());
+                builder.SetSideEffect();
+              },
+              [window](const Pass& pass, FrameGraphPassResources& resources,
+                       RenderGraphExecutePassContext& execute)
+              {
+                const auto blit = [&](const RenderOutputTarget& color,
+                                      RenderGraphResource target, UVec2 size)
+                {
+                  const auto& dst = resources.get<ImportedOutputImage>(target);
+                  if (!dst.currentImage || !size.x || !size.y)
+                    return;
+                  const auto& src =
+                      resources.get<RenderGraphImage>(color.image);
+                  auto& commands = *execute.commandList;
+                  TransitionImage(commands, src.handle, src.layout,
+                                  ImageLayout::TransferSource, src.subresource);
+                  TransitionImage(commands, dst.currentImage, dst.layout,
+                                  ImageLayout::TransferDestination);
+                  commands.BlitImage(
+                      src.handle, dst.currentImage,
+                      {.srcOffsets = {UVec3(0),
+                                      UVec3(color.viewport.width,
+                                            color.viewport.height, 1)},
+                       .dstOffsets = {UVec3(0), UVec3(size, 1)}},
+                      ImageFilter::Nearest);
+                };
 
-            for (std::size_t i = 0; i < pass.eyes.size(); ++i)
-              blit(pass.colors[i], pass.eyes[i],
-                   {pass.colors[i].viewport.width, pass.colors[i].viewport.height});
-            if (!pass.colors.empty())
-            {
-              const auto size = window->GetWindow()->GetFramebufferSize();
-              blit(pass.colors.front(), pass.window, {size.width, size.height});
-            }
-          });
-    });
+                for (std::size_t i = 0; i < pass.eyes.size(); ++i)
+                  blit(pass.colors[i], pass.eyes[i],
+                       {pass.colors[i].viewport.width,
+                        pass.colors[i].viewport.height});
+                if (!pass.colors.empty())
+                {
+                  const auto size = window->GetWindow()->GetFramebufferSize();
+                  blit(pass.colors.front(), pass.window,
+                       {size.width, size.height});
+                }
+              });
+        });
     composer.Compile();
   }
 
@@ -874,14 +1028,17 @@ public:
     {
       frameMs = deltaTime * 1000.f;
       smoothFrameMs = smoothFrameMs > 0
-          ? std::lerp(smoothFrameMs, frameMs, std::min(deltaTime * 6.f, 1.f)) : frameMs;
+                          ? std::lerp(smoothFrameMs, frameMs,
+                                      std::min(deltaTime * 6.f, 1.f))
+                          : frameMs;
     }
     const auto renderStart = std::chrono::steady_clock::now();
 #endif
     composer.Render();
 #ifdef LIGHTHOUSE_IMGUI
     renderMs = std::chrono::duration<float, std::milli>(
-        std::chrono::steady_clock::now() - renderStart).count();
+                   std::chrono::steady_clock::now() - renderStart)
+                   .count();
 #endif
   }
 };
@@ -889,7 +1046,6 @@ public:
 
 int main(int argc, char** argv)
 {
-
 
   const std::string_view api = argc > 1 ? argv[1] : "";
   Config config;
