@@ -63,6 +63,7 @@
     "entt",
     "fastgltf",
     "shader-slang",
+    "yaml-cpp",
     "glslang",
     "spirv-cross",
     "libevdev",

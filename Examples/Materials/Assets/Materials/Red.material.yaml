@@ -1,0 +1,19 @@
+version: 1
+id: example.materials.red
+name: Red
+domain: lighthouse.surface
+shadingType: lighthouse.unlit
+shadingModel: lighthouse.unlit.standard
+
+parameters:
+  Color:
+    type: float3
+    default: [1.0, 0.0, 0.0]
+
+nodes: {}
+
+outputs:
+  Color:
+    parameter: Color
+  Opacity:
+    value: 1.0

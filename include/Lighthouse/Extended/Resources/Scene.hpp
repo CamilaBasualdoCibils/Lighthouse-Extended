@@ -1,7 +1,7 @@
 #pragma once
 
 #include <Lighthouse/Extended/Resources/Handle.hpp>
-#include <Lighthouse/Extended/Resources/Material.hpp>
+#include <Lighthouse/Extended/Resources/SceneLoadOptions.hpp>
 #include <Lighthouse/Extended/Resources/Model.hpp>
 #include <Lighthouse/Extended/World/Scene.hpp>
 #include <cstdint>
@@ -32,10 +32,8 @@ public:
 
   // Parses the glTF immediately; referenced image files remain references as
   // defined by the existing asset loader. No renderer or GPU work is performed.
-  static SceneResource FromGLTF(std::filesystem::path path)
-  {
-    return SceneResource(LoadGLTFSource(std::move(path)));
-  }
+  static SceneResource FromGLTF(std::filesystem::path path,
+                                const SceneLoadOptions& options = {});
 
   // Fresh entity registries, populated only. No renderer or systems are run.
   // If no default is specified, use the first scene; no scenes throws.
@@ -63,17 +61,7 @@ public:
 
   // A successful reload preserves identity and increments the revision.
   // Failure leaves all aliases unchanged; old source snapshots retain assets.
-  void UpdateGLTF(std::filesystem::path path)
-  {
-    if (m_state->revision == std::numeric_limits<std::uint64_t>::max())
-      throw std::overflow_error("Scene resource revision exhausted");
-    auto source = LoadGLTFSource(std::move(path));
-    static_assert(std::is_nothrow_move_assignable_v<SceneSource>);
-    auto catalog = BuildCatalog(source);
-    m_state->source = std::move(source);
-    m_state->catalog = std::move(catalog);
-    ++m_state->revision;
-  }
+  void UpdateGLTF(std::filesystem::path path, const SceneLoadOptions& options = {});
 
   bool operator==(const SceneResource& other) const noexcept
   {
@@ -86,7 +74,8 @@ public:
 
 private:
   struct Catalog;
-  static std::shared_ptr<const Catalog> BuildCatalog(const SceneSource& source);
+  static std::shared_ptr<const Catalog> BuildCatalog(const GLTFScene& source,
+                                                     const SceneLoadOptions& options);
   struct State
   {
     ResourceID id;
@@ -96,19 +85,6 @@ private:
   };
   std::shared_ptr<State> m_state;
 
-  explicit SceneResource(SceneSource source)
-      : m_state(std::make_shared<State>(State{
-            ResourceDetail::nextID.fetch_add(1, std::memory_order_relaxed), 1,
-            source, BuildCatalog(source)}))
-  {
-  }
-
-  static GLTFScene LoadGLTFSource(std::filesystem::path path)
-  {
-    if (path.empty())
-      throw std::invalid_argument("Scene resource requires a glTF path");
-    auto asset = std::make_shared<const GLTFAsset>(Assets::ParseGLTF(path));
-    return {std::move(path), std::move(asset)};
-  }
+  explicit SceneResource(std::shared_ptr<State> state) : m_state(std::move(state)) {}
 };
 } // namespace Lighthouse

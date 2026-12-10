@@ -4,9 +4,9 @@
 #include <Lighthouse/Extended/World/Entity/Transform.hpp>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <fstream>
-#include <map>
 #include <set>
 
 namespace Lighthouse
@@ -147,12 +147,6 @@ struct MeshPageStorage
   explicit MeshPageStorage(IRenderDevice& renderDevice) : device(renderDevice) {}
   ~MeshPageStorage()
   {
-    for (const auto& albedo : albedos)
-    {
-      if (albedo.sampler) device.DestroySampler(albedo.sampler);
-      if (albedo.image.viewHandle) device.DestroyImageView(albedo.image.viewHandle);
-      if (albedo.image.handle) device.DestroyImage(albedo.image.handle);
-    }
     for (const auto& buffer : buffers)
       if (buffer.handle)
         device.DestroyBuffer(buffer.handle);
@@ -164,7 +158,7 @@ struct MeshPageStorage
     ImportedRenderGraphBuffer::Desc desc;
   };
 
-  enum Slot { Vertices, Indices, Meshes, Instances, Transforms, Materials, WireIndices, Count };
+  enum Slot { Vertices, Indices, Meshes, Instances, Transforms, WireIndices, Count };
 
   void Upload(Slot slot, std::span<const std::byte> data, BufferUsage usage)
   {
@@ -179,47 +173,17 @@ struct MeshPageStorage
     return graph.Import(name, buffer.desc, ImportedRenderGraphBuffer{buffer.handle});
   }
 
-  struct Albedo
-  {
-    ImportedRenderGraphImage image{};
-    ImportedRenderGraphImage::Desc desc{};
-    SamplerHandle sampler{};
-  };
-
-  std::size_t UploadAlbedo(const TextureHandle& texture)
-  {
-    const auto index = albedos.size();
-    auto& albedo = albedos.emplace_back();
-    auto pixels = texture ? texture.GetImage().Resolve() :
-        ImageData({1, 1}, ImageFormat::RGBA8, std::vector<std::byte>(4, std::byte{255}));
-    if (pixels.format == ImageFormat::RGBA8)
-      pixels.format = ImageFormat::RGBA8Srgb;
-    pixels.generateMipmaps = false;
-    const auto desc = pixels.ToImageDesc();
-    albedo.desc = {desc.width, desc.height, desc.format, desc.usage};
-    albedo.image.handle = device.CreateImage(desc);
-    albedo.image.viewHandle = device.CreateImageView(
-        {.image = albedo.image.handle, .mipLevelCount = desc.mipLevels});
-    albedo.image.layout = device.GetImageLayout(albedo.image.handle);
-    albedo.image.subresource.mipLevelCount = desc.mipLevels;
-    albedo.sampler = device.CreateSampler(texture ? texture.GetSampler() : SamplerDesc{});
-    return index;
-  }
-
   IRenderDevice& device;
   std::array<Allocation, Count> buffers{};
   std::vector<MeshPage::Draw> draws;
-  std::vector<Albedo> albedos;
 };
 
 void SceneMeshView::SetScene(IRenderDevice& device, const Scene& scene)
 {
   std::vector<MeshPage::Vertex> vertices;
-  std::map<std::uint64_t, std::size_t> albedos;
   std::vector<std::uint32_t> indices;
   std::vector<UVec4> meshRecords, instances;
   std::vector<Mat4> transforms;
-  std::vector<Vec4> materials;
   auto storage = std::make_shared<MeshPageStorage>(device);
   const auto& registry = scene.Registry();
   for (auto entity : registry.view<MeshRender>())
@@ -241,9 +205,31 @@ void SceneMeshView::SetScene(IRenderDevice& device, const Scene& scene)
       current = transform->GetParent().value_or(entt::null);
     }
 
-    const auto material = ReadMaterial(component.material);
-    const auto texCoord = material.baseColorTexture ? material.baseColorTexture->texCoord : 0;
-    const auto mesh = ReadMesh(component.mesh, texCoord);
+    const auto coordinates = component.material
+        ? component.material.GetTextureCoordinates("baseColor") : std::nullopt;
+    std::uint32_t texCoord = 0;
+    if (coordinates)
+      texCoord = coordinates->transform ? coordinates->transform->channel.value_or(coordinates->channel)
+                                        : coordinates->channel;
+    else
+    {
+      const auto material = ReadMaterial(component.material);
+      if (material.baseColorTexture)
+        texCoord = material.baseColorTexture->texCoord;
+    }
+    auto mesh = ReadMesh(component.mesh, texCoord);
+    if (coordinates && coordinates->transform)
+    {
+      const auto& uv = *coordinates->transform;
+      const auto cosine = std::cos(uv.rotation);
+      const auto sine = std::sin(uv.rotation);
+      for (auto& vertex : mesh.vertices)
+      {
+        const auto scaled = vertex.uv * uv.scale;
+        vertex.uv = uv.offset + Vec2(cosine * scaled.x - sine * scaled.y,
+                                    sine * scaled.x + cosine * scaled.y);
+      }
+    }
     const auto count = mesh.indices.empty() ? mesh.vertices.size() : mesh.indices.size();
     if (mesh.topology != PrimitiveTopology::TriangleList || count % 3)
       throw std::runtime_error("Unlit requires triangle lists");
@@ -257,21 +243,10 @@ void SceneMeshView::SetScene(IRenderDevice& device, const Scene& scene)
     const auto record = static_cast<std::uint32_t>(storage->draws.size());
     const auto firstIndex = static_cast<std::uint32_t>(indices.size());
     const auto indexCount = static_cast<std::uint32_t>(count);
-    TextureHandle texture;
-    if (component.material)
-    {
-      const auto& textures = component.material.GetTextures();
-      if (const auto found = textures.find("baseColor"); found != textures.end())
-        texture = found->second;
-    }
-    auto [albedo, inserted] = albedos.try_emplace(texture.GetID());
-    if (inserted)
-      albedo->second = storage->UploadAlbedo(texture);
-    storage->draws.push_back({firstIndex, indexCount, albedo->second});
+    storage->draws.push_back({firstIndex, indexCount, component.material});
     meshRecords.emplace_back(firstIndex, indexCount, 0, 0);
-    instances.emplace_back(record, record, record, 0);
+    instances.emplace_back(record, record, 0, 0);
     transforms.push_back(world);
-    materials.push_back(material.baseColorFactor);
     for (const auto& vertex : mesh.vertices)
       vertices.push_back({vertex.position, vertex.uv});
     for (std::size_t i = 0; i < count; ++i)
@@ -301,7 +276,6 @@ void SceneMeshView::SetScene(IRenderDevice& device, const Scene& scene)
     storage->Upload(MeshPageStorage::Meshes, AsBytes(meshRecords), BufferUsage::Storage);
     storage->Upload(MeshPageStorage::Instances, AsBytes(instances), BufferUsage::Storage);
     storage->Upload(MeshPageStorage::Transforms, AsBytes(transforms), BufferUsage::Storage);
-    storage->Upload(MeshPageStorage::Materials, AsBytes(materials), BufferUsage::Storage);
   }
 
   const auto revision = m_page.geometryRevision + 1;
@@ -310,7 +284,7 @@ void SceneMeshView::SetScene(IRenderDevice& device, const Scene& scene)
   const auto id = m_page.id ? m_page.id : nextID.fetch_add(1, std::memory_order_relaxed);
   m_page = {.id = id, .meshCount = count, .instanceCount = count,
             .geometryRevision = revision, .instanceRevision = revision,
-            .materialRevision = revision, .draws = storage->draws,
+            .draws = storage->draws,
             .storage = std::move(storage)};
 }
 
@@ -326,11 +300,6 @@ std::span<const MeshPage> SceneMeshView::BuildGraph(RenderGraph& graph)
   m_page.meshes = storage.Import(graph, MeshPageStorage::Meshes, "Scene meshes");
   m_page.instances = storage.Import(graph, MeshPageStorage::Instances, "Scene instances");
   m_page.transforms = storage.Import(graph, MeshPageStorage::Transforms, "Scene transforms");
-  m_page.materials = storage.Import(graph, MeshPageStorage::Materials, "Scene materials");
-  m_page.albedos.clear();
-  for (const auto& albedo : storage.albedos)
-    m_page.albedos.push_back({
-        graph.Import("Scene albedo", albedo.desc, albedo.image), albedo.sampler});
   return std::span(&m_page, 1);
 }
 } // namespace Lighthouse

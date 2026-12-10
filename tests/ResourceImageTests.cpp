@@ -103,3 +103,18 @@ TEST(ResourceImage, ExternalAndEmbeddedGLTFImagesDecodeConsistently)
     }
   }
 }
+
+TEST(ResourceImage, STBDecodesPNGAndJPEGToRGBA8) {
+  const auto directory=std::filesystem::path(LIGHTHOUSE_TEST_SOURCE_DIR)/"tests/Fixtures";
+  for (const auto* name : {"Decoder.png", "Decoder.jpg"}) {
+    const auto image=Resource::LoadImage(directory/name).Resolve();
+    ASSERT_EQ(image.GetFormat(),ImageFormat::RGBA8);
+    ASSERT_EQ(image.GetResolution(),UVec2(2,2));
+    for (std::size_t i=0;i<image.GetData().size();i+=4) {
+      EXPECT_NEAR(std::to_integer<int>(image.GetData()[i]),64,2);
+      EXPECT_NEAR(std::to_integer<int>(image.GetData()[i+1]),128,2);
+      EXPECT_NEAR(std::to_integer<int>(image.GetData()[i+2]),192,2);
+      EXPECT_EQ(image.GetData()[i+3],std::byte{255});
+    }
+  }
+}

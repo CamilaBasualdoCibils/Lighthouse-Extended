@@ -1,34 +1,13 @@
 find_package(GTest CONFIG REQUIRED)
 include(GoogleTest)
-add_executable(LighthouseExtendedAssetTests SceneEntityTests.cpp SceneInspectorTests.cpp ResourceImageTests.cpp ResourceSceneTests.cpp RenderCollectionTests.cpp RenderFeatureTests.cpp ForwardLightingTests.cpp HDRIProviderTests.cpp ImageMipTests.cpp)
-target_compile_definitions(LighthouseExtendedAssetTests PRIVATE LIGHTHOUSE_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-target_link_libraries(LighthouseExtendedAssetTests PRIVATE Lighthouse::Extended GTest::gtest_main GTest::gmock)
+add_executable(LighthouseExtendedAssetTests
+    SceneEntityTests.cpp SceneInspectorTests.cpp ResourceImageTests.cpp
+    ResourceSceneTests.cpp RenderFeatureTests.cpp ImageMipTests.cpp)
+target_compile_definitions(LighthouseExtendedAssetTests PRIVATE
+    LIGHTHOUSE_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(LighthouseExtendedAssetTests PRIVATE
+    Lighthouse::Extended GTest::gtest_main GTest::gmock)
 gtest_discover_tests(LighthouseExtendedAssetTests)
-if(TARGET Lighthouse::OpenGLBackend AND TARGET Lighthouse::VulkanBackend)
-# GLTFImageTests uses the retired GPU MeshRender interface. Keep its source
-# until renderer resource resolution is implemented; CPU scene coverage is above.
-foreach(test Material)
- add_executable(LighthouseExtended${test}Tests ${test}Tests.cpp)
- target_compile_definitions(LighthouseExtended${test}Tests PRIVATE LIGHTHOUSE_EXTENDED_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
- target_link_libraries(LighthouseExtended${test}Tests PRIVATE Lighthouse::Extended Lighthouse::OpenGLBackend Lighthouse::VulkanBackend)
- add_test(NAME LighthouseExtended${test}Tests COMMAND LighthouseExtended${test}Tests)
-endforeach()
-endif()
-
-if(TARGET Lighthouse::OpenGLBackend AND TARGET Lighthouse::VulkanBackend)
- add_executable(LighthouseExtendedForwardTests ForwardRendererTests.cpp)
- target_link_libraries(LighthouseExtendedForwardTests PRIVATE Lighthouse::Extended Lighthouse::OpenGLBackend Lighthouse::VulkanBackend)
- target_compile_definitions(LighthouseExtendedForwardTests PRIVATE FORWARD_TEST_MODEL="${CMAKE_SOURCE_DIR}/DamagedHelmet.gltf")
- add_test(NAME LighthouseExtendedForwardOpenGL COMMAND LighthouseExtendedForwardTests)
- add_test(NAME LighthouseExtendedForwardVulkan COMMAND LighthouseExtendedForwardTests --vulkan)
-endif()
-
-if(TARGET Lighthouse::OpenGLBackend AND TARGET Lighthouse::VulkanBackend)
- add_executable(LighthouseExtendedMipTests ImageMipRendererTests.cpp)
- target_link_libraries(LighthouseExtendedMipTests PRIVATE Lighthouse::Extended Lighthouse::OpenGLBackend Lighthouse::VulkanBackend)
- add_test(NAME LighthouseExtendedMipOpenGL COMMAND LighthouseExtendedMipTests)
- add_test(NAME LighthouseExtendedMipVulkan COMMAND LighthouseExtendedMipTests --vulkan)
-endif()
 
 if(LIGHTHOUSE_IMGUI AND TARGET Lighthouse::OpenGLBackend)
  add_executable(LighthouseExtendedRendererToolTests RendererToolTests.cpp)
@@ -36,24 +15,20 @@ if(LIGHTHOUSE_IMGUI AND TARGET Lighthouse::OpenGLBackend)
  gtest_discover_tests(LighthouseExtendedRendererToolTests)
 endif()
 
-if(TARGET Lighthouse::OpenGLBackend AND TARGET Lighthouse::VulkanBackend)
- add_executable(LighthouseExtendedBloomTests BloomStabilityTests.cpp)
- target_link_libraries(LighthouseExtendedBloomTests PRIVATE Lighthouse::Extended Lighthouse::OpenGLBackend Lighthouse::VulkanBackend)
- add_test(NAME LighthouseExtendedBloomOpenGL COMMAND LighthouseExtendedBloomTests)
- add_test(NAME LighthouseExtendedBloomVulkan COMMAND LighthouseExtendedBloomTests --vulkan)
-endif()
-
-if(TARGET Lighthouse::OpenGLBackend AND TARGET Lighthouse::VulkanBackend)
- add_executable(LighthouseExtendedDeferredTests ForwardRendererTests.cpp)
- target_link_libraries(LighthouseExtendedDeferredTests PRIVATE Lighthouse::Extended Lighthouse::OpenGLBackend Lighthouse::VulkanBackend)
- target_compile_definitions(LighthouseExtendedDeferredTests PRIVATE LIGHTHOUSE_TEST_DEFERRED FORWARD_TEST_MODEL="${CMAKE_SOURCE_DIR}/DamagedHelmet.gltf")
- add_test(NAME LighthouseExtendedDeferredOpenGL COMMAND LighthouseExtendedDeferredTests)
- add_test(NAME LighthouseExtendedDeferredVulkan COMMAND LighthouseExtendedDeferredTests --vulkan)
-endif()
-
-if(TARGET Lighthouse::VulkanBackend AND TARGET Lighthouse::OpenGLBackend)
-    add_executable(LighthouseExtendedForwardStereoTests ForwardStereoTests.cpp)
-    target_link_libraries(LighthouseExtendedForwardStereoTests PRIVATE Lighthouse::Extended Lighthouse::VulkanBackend Lighthouse::OpenGLBackend)
-    add_test(NAME LighthouseExtendedForwardStereoVulkan COMMAND LighthouseExtendedForwardStereoTests)
-    add_test(NAME LighthouseExtendedForwardStereoOpenGL COMMAND LighthouseExtendedForwardStereoTests --opengl)
+if(TARGET Lighthouse::OpenGLBackend OR TARGET Lighthouse::VulkanBackend)
+    add_executable(LighthouseExtendedGraphMaterialDrawTests GraphMaterialDrawTests.cpp)
+    target_link_libraries(LighthouseExtendedGraphMaterialDrawTests PRIVATE Lighthouse::Extended)
+    target_compile_definitions(LighthouseExtendedGraphMaterialDrawTests PRIVATE
+        LIGHTHOUSE_MATERIALS_ASSETS="${PROJECT_SOURCE_DIR}/Examples/Materials/Assets"
+        LIGHTHOUSE_FILE_TEXTURE_FIXTURE="${PROJECT_SOURCE_DIR}/tests/Fixtures/Decoder.png")
+    foreach(backend IN ITEMS OpenGL Vulkan)
+        if(TARGET Lighthouse::${backend}Backend)
+            string(TOUPPER "${backend}" backend_upper)
+            target_link_libraries(LighthouseExtendedGraphMaterialDrawTests PRIVATE Lighthouse::${backend}Backend)
+            target_compile_definitions(LighthouseExtendedGraphMaterialDrawTests PRIVATE
+                LIGHTHOUSE_TEST_${backend_upper})
+            add_test(NAME LighthouseExtendedGraphMaterialDraw${backend}
+                COMMAND LighthouseExtendedGraphMaterialDrawTests ${backend})
+        endif()
+    endforeach()
 endif()

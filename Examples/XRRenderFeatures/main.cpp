@@ -1,6 +1,11 @@
+#include <Lighthouse/Extended/EmbeddedResources.hpp>
+#include <Lighthouse/Extended/Rendering/Shaders/SlangCompiler.hpp>
 #include <Lighthouse/Backends/IO/GLFW/GLFWBackend.hpp>
 #include <Lighthouse/Backends/IO/OpenXR/OpenXRBackend.hpp>
-#include <Lighthouse/Engine/Assets/ShaderCompiler.hpp>
+#ifdef LIGHTHOUSE_IMGUI
+#include <Lighthouse/Engine/Rendering/ImGuiRenderTargetView.hpp>
+#include <imgui.h>
+#endif
 #include <Lighthouse/Engine/Rendering/RenderGraphComposer.hpp>
 #include <Lighthouse/Engine/Rendering/XRView.hpp>
 #include <Lighthouse/Extended/Core/ApplicationExtended.hpp>
@@ -16,12 +21,18 @@
 #endif
 #ifdef LIGHTHOUSE_XR_RENDER_FEATURE_VULKAN
 #include <Lighthouse/Backends/Render/Vulkan/VulkanBackend.hpp>
+#ifdef LIGHTHOUSE_IMGUI
+#include <Lighthouse/Backends/Render/Vulkan/VulkanRenderDevice.hpp>
+#endif
 #endif
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <iostream>
 #include <stdexcept>
@@ -37,14 +48,22 @@ constexpr float eyeHeight = 1.65f;
 class CardStencilView final : public IRenderView
 {
 public:
-  CardStencilView(XRView& xr, const RenderViewFamily& frame, const std::array<Mat4, 3>& cards)
-      : xr(xr), frame(frame), cards(cards) {}
+  CardStencilView(XRView& xr, const RenderViewFamily& frame, const std::array<Mat4, 3>& cards,
+                  const std::optional<Mat4>* wrist)
+      : xr(xr), frame(frame), cards(cards), wrist(wrist) {}
 
   void BuildGraph(ViewBuildContext& context) override
   {
-    auto draw = std::make_shared<CardDraw>(context.device);
-    draw->Initialize(xr.Targets().size());
-    gpu = draw;
+    const auto eyeCount = xr.Targets().size();
+    // Controller and card motion can rebuild the graph. The draw state depends
+    // only on the render device and the number of eyes.
+    if (!gpu || &gpu->device != &context.device || gpu->eyes.size() != eyeCount)
+    {
+      auto draw = std::make_shared<CardDraw>(context.device);
+      draw->Initialize(eyeCount, wrist != nullptr);
+      gpu = std::move(draw);
+    }
+    const auto draw = gpu;
     stencil.clear();
     for (std::size_t i = 0; i < xr.Targets().size(); ++i)
     {
@@ -67,9 +86,11 @@ public:
             if (!frame.active)
               return;
             const auto& eye = draw->eyes[i];
-            std::array<Mat4, 3> mvp;
+            std::array<Mat4, 4> mvp;
             for (std::size_t card = 0; card < cards.size(); ++card)
               mvp[card] = frame.views[i].ViewProjection() * cards[card];
+            mvp.back() = wrist && wrist->has_value()
+                ? frame.views[i].ViewProjection() * **wrist : Mat4(0);
             auto mapped = draw->device.MapMemory(eye.matrices);
             std::memcpy(mapped.data(), mvp.data(), sizeof(mvp));
             draw->device.FlushMappedMemoryRange(eye.matrices, 0, sizeof(mvp));
@@ -144,6 +165,47 @@ public:
         }).color;
   }
 
+#ifdef LIGHTHOUSE_IMGUI
+  RenderGraphResource CompositeTiming(RenderGraph& graph, std::size_t eye,
+                                      const RenderOutputTarget& background,
+                                      RenderGraphResource timing)
+  {
+    struct Pass { RenderGraphResource color, timing; };
+    return graph.AddPass<Pass>(
+        "Draw left wrist timing",
+        [&](RenderGraph::Builder& builder, Pass& data)
+        {
+          data.color = builder.Write(background.image);
+          data.timing = builder.Read(timing);
+        },
+        [this, draw = gpu, eye, size = background.viewport](const Pass& data,
+            FrameGraphPassResources& resources, RenderGraphExecutePassContext& execute)
+        {
+          if (!frame.active || !wrist->has_value())
+            return;
+          const auto image = resources.get<RenderGraphImage>(data.timing).viewHandle;
+          const DescriptorWrite texture{.binding = 1, .resource = DescriptorImageInfo{image, draw->sampler}};
+          const auto set = draw->eyes[eye].timingSet;
+          draw->device.UpdateDescriptorSet(set, std::span(&texture, 1));
+
+          auto& cmd = *execute.commandList;
+          cmd.PipelineBarrier({.memoryBarriers = std::array{MemoryBarrierDesc{
+              .srcStageMask = PipelineStage::ColorAttachmentOutput,
+              .srcAccessMask = PipelineAccess::ColorAttachmentWrite,
+              .dstStageMask = PipelineStage::ColorAttachmentOutput,
+              .dstAccessMask = {PipelineAccess::ColorAttachmentRead, PipelineAccess::ColorAttachmentWrite}}}});
+          cmd.BeginRendering({
+              .colorAttachment = resources.get<RenderGraphImage>(data.color).viewHandle,
+              .width = size.width, .height = size.height});
+          cmd.BindPipeline(draw->timingPipeline);
+          cmd.BindDescriptorSet(0, set);
+          cmd.SetDrawIndex(static_cast<std::uint32_t>(cards.size()));
+          cmd.Draw(PrimitiveTopology::TriangleList, 6, 0);
+          cmd.EndRendering();
+        }).color;
+  }
+#endif
+
 private:
   static constexpr auto stencilFormat = ImageFormat::Depth24Stencil8;
   struct CardDraw
@@ -152,6 +214,9 @@ private:
     {
       BufferHandle matrices;
       DescriptorSetHandle maskSet, compositeSet;
+#ifdef LIGHTHOUSE_IMGUI
+      DescriptorSetHandle timingSet{};
+#endif
     };
 
     explicit CardDraw(IRenderDevice& device) : device(device) {}
@@ -161,10 +226,18 @@ private:
       {
         if (eye.maskSet) device.DestroyDescriptorSet(eye.maskSet);
         if (eye.compositeSet) device.DestroyDescriptorSet(eye.compositeSet);
+#ifdef LIGHTHOUSE_IMGUI
+        if (eye.timingSet) device.DestroyDescriptorSet(eye.timingSet);
+#endif
         if (eye.matrices) device.DestroyBuffer(eye.matrices);
       }
       if (maskPipeline) device.DestroyPipeline(maskPipeline);
       if (compositePipeline) device.DestroyPipeline(compositePipeline);
+#ifdef LIGHTHOUSE_IMGUI
+      if (timingPipeline) device.DestroyPipeline(timingPipeline);
+      if (timingVertex) device.DestroyModule(timingVertex);
+      if (timingFragment) device.DestroyModule(timingFragment);
+#endif
       if (maskLayout) device.DestroyPipelineLayout(maskLayout);
       if (compositeLayout) device.DestroyPipelineLayout(compositeLayout);
       if (maskSetLayout) device.DestroyDescriptorSetLayout(maskSetLayout);
@@ -175,26 +248,16 @@ private:
       if (compositeFragment) device.DestroyModule(compositeFragment);
     }
 
-    void Initialize(std::size_t eyeCount)
+    void Initialize(std::size_t eyeCount, [[maybe_unused]] bool showTiming)
     {
-      vertex = device.CreateShaderModule(ShaderCompiler::Compile(R"(#version 450
-layout(set=0,binding=0) uniform Cards { mat4 mvp[3]; } cards;
-layout(push_constant) uniform DrawIndex { uint index; } EESG_draw;
-void main() {
-  const vec2 corners[6] = vec2[6](vec2(-.5,-.5), vec2(.5,-.5), vec2(.5,.5),
-                                  vec2(-.5,-.5), vec2(.5,.5), vec2(-.5,.5));
-  gl_Position = cards.mvp[EESG_draw.index] * vec4(corners[gl_VertexIndex], 0, 1);
-}
-)", {.stage = ShaderStage::Vertex}));
-      maskFragment = device.CreateShaderModule(ShaderCompiler::Compile(R"(#version 450
-layout(location=0) out float scratch;
-void main() { scratch = 0; }
-)", {.stage = ShaderStage::Fragment}));
-      compositeFragment = device.CreateShaderModule(ShaderCompiler::Compile(R"(#version 450
-layout(set=0,binding=1) uniform sampler2D overlay;
-layout(location=0) out vec4 color;
-void main() { color = texelFetch(overlay, ivec2(gl_FragCoord.xy), 0); }
-)", {.stage = ShaderStage::Fragment}));
+      const Extended::SlangSource source{
+          "xr_card_composite", ExtendedEmbedded::ReadText("examples/xr/Composite.slang")};
+      vertex = device.CreateShaderModule(
+          Extended::CompileSlang(source, ShaderStage::Vertex, "CardVS"));
+      maskFragment = device.CreateShaderModule(
+          Extended::CompileSlang(source, ShaderStage::Fragment, "MaskPS"));
+      compositeFragment = device.CreateShaderModule(
+          Extended::CompileSlang(source, ShaderStage::Fragment, "CompositePS"));
 
       const auto matrices = DescriptorBindingDesc{
           .binding = 0, .type = DescriptorType::UniformBuffer, .stages = ShaderStageFlags::Vertex};
@@ -214,18 +277,42 @@ void main() { color = texelFetch(overlay, ivec2(gl_FragCoord.xy), 0); }
           .colorFormats = {ImageFormat::RGBA8Srgb},
           .depthFormat = stencilFormat, .stencilFormat = stencilFormat, .layout = compositeLayout,
           .depthStencil = {.stencil = StencilMode::Equal}});
+#ifdef LIGHTHOUSE_IMGUI
+      if (showTiming)
+      {
+        // ImGui's native backends produce opposite texture orientations.
+        bool flipTimingUV = false;
+#ifdef LIGHTHOUSE_XR_RENDER_FEATURE_VULKAN
+        flipTimingUV = dynamic_cast<VulkanRenderDevice*>(&device) != nullptr;
+#endif
+        timingVertex = device.CreateShaderModule(Extended::CompileSlang(
+            source, ShaderStage::Vertex, flipTimingUV ? "TimingVSVulkan" : "TimingVSOpenGL"));
+        timingFragment = device.CreateShaderModule(
+            Extended::CompileSlang(source, ShaderStage::Fragment, "TimingPS"));
+        timingPipeline = device.CreatePipeline({
+            .vertexShader = timingVertex, .fragmentShader = timingFragment,
+            .colorFormats = {ImageFormat::RGBA8Srgb}, .layout = compositeLayout});
+      }
+#endif
       sampler = device.CreateSampler({});
       eyes.resize(eyeCount);
       for (auto& eye : eyes)
       {
         eye.matrices = device.CreateBuffer({
-            .size = sizeof(Mat4) * 3, .usage = BufferUsage::Uniform,
+            .size = sizeof(Mat4) * 4, .usage = BufferUsage::Uniform,
             .memory = {.requiredAccess = MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
         eye.maskSet = device.CreateDescriptorSet({maskSetLayout});
         eye.compositeSet = device.CreateDescriptorSet({compositeSetLayout});
         const DescriptorWrite matricesWrite{.resource = DescriptorBufferInfo{eye.matrices}};
         device.UpdateDescriptorSet(eye.maskSet, std::span(&matricesWrite, 1));
         device.UpdateDescriptorSet(eye.compositeSet, std::span(&matricesWrite, 1));
+#ifdef LIGHTHOUSE_IMGUI
+        if (showTiming)
+        {
+          eye.timingSet = device.CreateDescriptorSet({compositeSetLayout});
+          device.UpdateDescriptorSet(eye.timingSet, std::span(&matricesWrite, 1));
+        }
+#endif
       }
     }
 
@@ -234,6 +321,10 @@ void main() { color = texelFetch(overlay, ivec2(gl_FragCoord.xy), 0); }
     DescriptorSetLayoutHandle maskSetLayout, compositeSetLayout;
     PipelineLayoutHandle maskLayout, compositeLayout;
     GraphicsPipelineHandle maskPipeline, compositePipeline;
+#ifdef LIGHTHOUSE_IMGUI
+    ShaderModuleHandle timingVertex{}, timingFragment{};
+    GraphicsPipelineHandle timingPipeline{};
+#endif
     SamplerHandle sampler;
     std::vector<Eye> eyes;
   };
@@ -241,8 +332,100 @@ void main() { color = texelFetch(overlay, ivec2(gl_FragCoord.xy), 0); }
   XRView& xr;
   const RenderViewFamily& frame;
   const std::array<Mat4, 3>& cards;
+  const std::optional<Mat4>* wrist;
   std::shared_ptr<CardDraw> gpu;
   std::vector<RenderGraphResource> stencil;
+};
+
+// The example's interaction meshes are fixed. Only their transform data changes.
+class TrackedObjectsView final : public IMeshView
+{
+public:
+  ~TrackedObjectsView() override
+  {
+    if (buffer)
+      device->DestroyBuffer(buffer);
+  }
+
+  void SetScene(IRenderDevice& renderDevice, const Scene& objects) override
+  {
+    if (scene)
+      throw std::logic_error("Tracked objects are initialized once");
+    geometry.SetScene(renderDevice, objects);
+    scene = objects;
+    device = &renderDevice;
+  }
+
+  std::span<const MeshPage> BuildGraph(RenderGraph& graph) override
+  {
+    const auto pages = geometry.BuildGraph(graph);
+    if (pages.empty())
+      return {};
+    if (pages.size() != 1 || pages.front().instanceCount != pages.front().draws.size())
+      throw std::logic_error("Tracked objects require a single mesh page with one instance per draw");
+
+    page = pages.front();
+    if (!buffer)
+    {
+      const auto& registry = scene->Registry();
+      std::map<std::uint64_t, entt::entity> entityByMaterial;
+      for (const auto entity : registry.view<MeshRender, Transform>())
+      {
+        const auto& mesh = registry.get<MeshRender>(entity);
+        if (mesh.visible && mesh.mesh)
+        {
+          // Each marker and card has a material handle unique to that object.
+          if (!mesh.material || !entityByMaterial.emplace(mesh.material.GetID(), entity).second)
+            throw std::logic_error("Each tracked object requires a unique material handle");
+          if (registry.get<Transform>(entity).HasParent())
+            throw std::logic_error("Tracked objects require world-space transforms");
+        }
+      }
+      for (const auto& draw : page.draws)
+        entities.push_back(entityByMaterial.at(draw.material.GetID()));
+      matrices.resize(entities.size());
+      const auto data = GatherTransforms();
+      buffer = device->CreateBuffer({
+          .size = data.size(), .usage = BufferUsage::Storage, .initialData = data,
+          .memory = {.requiredAccess = MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
+    }
+
+    // SceneMeshView's instance record indexes its transform by draw order.
+    // Keep the original geometry and instance table, backed by writable poses.
+    page.transforms = graph.Import("Tracked object transforms",
+        ImportedRenderGraphBuffer::Desc{.size = matrices.size() * sizeof(Mat4),
+                                        .usage = BufferUsage::Storage},
+        ImportedRenderGraphBuffer{buffer});
+    return {&page, 1};
+  }
+
+  void UpdateTransforms()
+  {
+    if (!buffer)
+      return;
+    const auto data = GatherTransforms();
+    auto mapped = device->MapMemory(buffer);
+    std::memcpy(mapped.data(), data.data(), data.size());
+    device->FlushMappedMemoryRange(buffer, 0, data.size());
+    device->UnmapMemory(buffer);
+  }
+
+private:
+  std::span<const std::byte> GatherTransforms()
+  {
+    const auto& registry = scene->Registry();
+    for (std::size_t i = 0; i < entities.size(); ++i)
+      matrices[i] = registry.get<Transform>(entities[i]).GetMatrix();
+    return std::as_bytes(std::span(matrices));
+  }
+
+  SceneMeshView geometry;
+  std::optional<Scene> scene;
+  IRenderDevice* device{};
+  BufferHandle buffer{};
+  MeshPage page;
+  std::vector<entt::entity> entities;
+  std::vector<Mat4> matrices;
 };
 
 class XRRenderFeatures final : public IApplicationExtended
@@ -255,6 +438,67 @@ class XRRenderFeatures final : public IApplicationExtended
     Mat4 grabOffset{1};
     bool pressed{};
   };
+
+#ifdef LIGHTHOUSE_IMGUI
+  void UpdateWristPanel(const XRView& xr, std::span<const XRProjectionView> eyes)
+  {
+    wristPose.reset();
+    if (eyes.empty() || !hands[0].grip->IsActive())
+      return;
+    const auto& grip = hands[0].grip->GetPose();
+    if (!grip.positionValid || !grip.orientationValid ||
+        grip.timestamp != xr.PredictedDisplayTime() || grip.space != xr.ReferenceSpace())
+      return;
+
+    const auto& eye = eyes.front().projection.pose;
+    const Vec3 head = (eye.position + eyes.back().projection.pose.position) * 0.5f;
+    // The grip pose puts the panel just behind and above the controller.
+    const Vec3 center = grip.position + grip.orientation * Vec3(0, 0.055f, 0.08f);
+    const Vec3 toHead = head - center;
+    if (glm::dot(toHead, toHead) < 0.01f)
+      return;
+    const Vec3 normal = glm::normalize(toHead);
+    Vec3 right = glm::cross(eye.orientation * Vec3(0, 1, 0), normal);
+    if (glm::dot(right, right) < 0.0001f)
+    {
+      const Vec3 eyeRight = eye.orientation * Vec3(1, 0, 0);
+      right = eyeRight - normal * glm::dot(eyeRight, normal);
+    }
+    right = glm::normalize(right);
+    const Vec3 up = glm::cross(normal, right);
+    const Vec3 world = center + Vec3(0, eyeHeight, 0);
+    wristPose = Mat4(Vec4(right * 0.23f, 0), Vec4(up * 0.104f, 0),
+                     Vec4(normal, 0), Vec4(world, 1));
+  }
+
+  void DrawWristTiming(const XRView& xr) const
+  {
+    ImGui::SetNextWindowPos({0, 0});
+    ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {20, 14});
+    ImGui::Begin("Wrist timing", nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::SetWindowFontScale(1.8f);
+    ImGui::TextUnformatted("XR Frame Timing");
+    ImGui::Separator();
+    if (smoothFrameMs > 0)
+      ImGui::Text("%.0f FPS", 1000.f / smoothFrameMs);
+    else
+      ImGui::TextUnformatted("-- FPS");
+    ImGui::Text("Frame interval   %.2f ms", frameMs);
+    ImGui::Text("Render call      %.2f ms", renderMs);
+    const std::chrono::duration<float, std::milli> period = xr.PredictedDisplayPeriod();
+    if (period.count() > 0)
+      ImGui::Text("XR display       %.2f ms", period.count());
+    ImGui::End();
+    ImGui::PopStyleVar();
+  }
+
+  std::optional<Mat4> wristPose;
+  float frameMs{};
+  float smoothFrameMs{};
+  float renderMs{};
+#endif
 
   void CreateInteractionEntities()
   {
@@ -307,10 +551,7 @@ class XRRenderFeatures final : public IApplicationExtended
       if (!current(grip))
       {
         if (marker.GetScale() != Vec3(0))
-        {
           marker.SetScale(Vec3(0));
-          interactionChanged = true;
-        }
         hand.held.reset();
         continue;
       }
@@ -322,7 +563,6 @@ class XRRenderFeatures final : public IApplicationExtended
         marker.SetPos(position);
         marker.SetRot(grip.orientation);
         marker.SetScale(Vec3(0.075f));
-        interactionChanged = true;
       }
       const Mat4 gripMatrix = glm::translate(Mat4(1), position) *
                               glm::mat4_cast(grip.orientation);
@@ -344,20 +584,20 @@ class XRRenderFeatures final : public IApplicationExtended
         auto& panel = panels[*hand.held].Get<Transform>();
         const Mat4 pose = gripMatrix * hand.grabOffset;
         if (panel.GetMatrix() != pose)
-        {
           panel.SetMatrix(pose);
-          interactionChanged = true;
-        }
       }
     }
   }
 
   Entity Add(const char* name, ModelHandle model, std::array<unsigned char, 3> color)
   {
-    auto material = MaterialResource::FromData();
-    material.SetTexture("baseColor", TextureResource::FromImage(Image::FromData(
-        ImageData({1, 1}, ImageFormat::RGBA8Srgb,
-                  {std::byte(color[0]), std::byte(color[1]), std::byte(color[2]), std::byte{255}}))));
+    const auto toLinear = [](unsigned char channel)
+    {
+      const float srgb = channel / 255.f;
+      return srgb <= 0.04045f ? srgb / 12.92f : std::pow((srgb + 0.055f) / 1.055f, 2.4f);
+    };
+    auto material = MaterialResource::FromData({
+        .baseColorFactor = {toLinear(color[0]), toLinear(color[1]), toLinear(color[2]), 1.f}});
     auto entity = objects.CreateEntity(name);
     entity.Add<Transform>();
     entity.Add<MeshRender>(std::move(model), std::move(material));
@@ -381,7 +621,6 @@ class XRRenderFeatures final : public IApplicationExtended
                Vec4(-forward, 0), Vec4(center, 1)));
     }
     placed = true;
-    interactionChanged = true;
   }
 
   std::optional<std::size_t> PickPanel(Vec3 origin, Vec3 direction) const
@@ -413,9 +652,8 @@ class XRRenderFeatures final : public IApplicationExtended
   std::array<Hand, 2> hands;
   std::array<Entity, 3> panels;
   std::vector<std::shared_ptr<IInputDevice>> devices;
-  SceneMeshView* interactionMeshes{};
+  TrackedObjectsView* interactionMeshes{};
   bool placed{};
-  bool interactionChanged{};
   RenderViewFamily frameViews;
   std::array<Mat4, 3> cardTransforms{Mat4(0), Mat4(0), Mat4(0)};
 
@@ -502,8 +740,8 @@ class XRRenderFeatures final : public IApplicationExtended
     }
     input->SetEnabled(true);
     courtyardMeshes->SetScene(device, scene);
-    interactionMeshes = &unlitProvider->AddProvider<SceneMeshView>();
-    interactionMeshes->SetScene(*composer.GetRenderDevice(), objects);
+    interactionMeshes = &unlitProvider->AddProvider<TrackedObjectsView>();
+    interactionMeshes->SetScene(device, objects);
     wireframe.SetRenderFeature<WireframeRenderFeature>(std::move(wireProvider));
     unlit.SetRenderFeature<UnlitRenderFeature>(std::move(unlitProvider));
 
@@ -518,7 +756,14 @@ class XRRenderFeatures final : public IApplicationExtended
       {
         GetInputSystem().Update();
         UpdateInteraction(*xr, projections);
+        // PrepareFrame runs after the composer retires the previous frame.
+        interactionMeshes->UpdateTransforms();
+        for (std::size_t i = 0; i < panels.size(); ++i)
+          cardTransforms[i] = panels[i].Get<Transform>().GetMatrix();
       }
+#ifdef LIGHTHOUSE_IMGUI
+      UpdateWristPanel(*xr, family.active ? projections : std::span<const XRProjectionView>{});
+#endif
       for (std::size_t i = 0; i < targets.size(); ++i)
       {
         RenderViewData view{
@@ -538,15 +783,36 @@ class XRRenderFeatures final : public IApplicationExtended
       return frameViews;
     });
     unlit.SetViewFamily([this] { return frameViews; });
+    const std::optional<Mat4>* wrist = nullptr;
+#ifdef LIGHTHOUSE_IMGUI
+    ImGuiRenderTargetView* timing = nullptr;
+    if (controllers[0])
+    {
+      timing = composer.GetView<ImGuiRenderTargetView>(
+          composer.CreateView<ImGuiRenderTargetView>(
+              ImGuiRenderTargetDesc{.resolution = {512, 232}}, [this, xr] { DrawWristTiming(*xr); }));
+      wrist = &wristPose;
+    }
+#endif
     auto* masks = composer.GetView<CardStencilView>(
-        composer.CreateView<CardStencilView>(*xr, frameViews, cardTransforms));
+        composer.CreateView<CardStencilView>(*xr, frameViews, cardTransforms, wrist));
 
-    composer.AddLambdaTechnique([xr, window, masks, &wireframe, &unlit](TechniqueBuildContext& context)
+    composer.AddLambdaTechnique([xr, window, masks, &wireframe, &unlit
+#ifdef LIGHTHOUSE_IMGUI
+                                , timing
+#endif
+                               ](TechniqueBuildContext& context)
     {
       auto colors = unlit.GetResult().outputs.at(UnlitRenderFeature::ColorOutput);
       const auto& wireColors = wireframe.GetResult().outputs.at(WireframeRenderFeature::ColorOutput);
       for (std::size_t i = 0; i < colors.size(); ++i)
+      {
         colors[i].image = masks->Composite(context.graph, i, colors[i], wireColors[i].image);
+#ifdef LIGHTHOUSE_IMGUI
+        if (timing)
+          colors[i].image = masks->CompositeTiming(context.graph, i, colors[i], timing->GetRenderTarget());
+#endif
+      }
       struct Pass
       {
         std::vector<RenderOutputTarget> colors;
@@ -600,18 +866,23 @@ class XRRenderFeatures final : public IApplicationExtended
   }
 
 public:
-  void OnUpdate(float) override
+  void OnUpdate([[maybe_unused]] float deltaTime) override
   {
     auto& composer = GetComposer();
-    if (interactionChanged)
+#ifdef LIGHTHOUSE_IMGUI
+    if (deltaTime > 0.001f && std::isfinite(deltaTime))
     {
-      interactionMeshes->SetScene(*composer.GetRenderDevice(), objects);
-      for (std::size_t i = 0; i < panels.size(); ++i)
-        cardTransforms[i] = panels[i].Get<Transform>().GetMatrix();
-      composer.Compile();
-      interactionChanged = false;
+      frameMs = deltaTime * 1000.f;
+      smoothFrameMs = smoothFrameMs > 0
+          ? std::lerp(smoothFrameMs, frameMs, std::min(deltaTime * 6.f, 1.f)) : frameMs;
     }
+    const auto renderStart = std::chrono::steady_clock::now();
+#endif
     composer.Render();
+#ifdef LIGHTHOUSE_IMGUI
+    renderMs = std::chrono::duration<float, std::milli>(
+        std::chrono::steady_clock::now() - renderStart).count();
+#endif
   }
 };
 } // namespace

@@ -1,10 +1,25 @@
 #pragma once
 #include <Lighthouse/Extended/Resources/Texture.hpp>
-#include <Lighthouse/Extended/Materials/Materials.hpp>
+#include <Lighthouse/Extended/Rendering/Materials/MaterialInstance.hpp>
 #include <map>
+#include <optional>
 #include <string>
 namespace Lighthouse
 {
+struct MaterialTextureTransform
+{
+  Vec2 offset{0.0f};
+  Vec2 scale{1.0f};
+  float rotation{};
+  std::optional<std::uint32_t> channel;
+};
+
+struct MaterialTextureCoordinates
+{
+  std::uint32_t channel{};
+  std::optional<MaterialTextureTransform> transform;
+};
+
 struct GLTFMaterial
 {
   std::shared_ptr<const GLTFAsset> asset;
@@ -14,12 +29,17 @@ struct OwnedMaterial
 {
   MaterialAsset data;
 };
-struct DefinedMaterial
+struct GraphMaterialAsset;
+struct GraphMaterialDefinition
 {
-  std::filesystem::path path;
-  std::map<std::string, MaterialValue> parameters;
+  std::shared_ptr<const GraphMaterialAsset> asset;
 };
-using MaterialSource = std::variant<GLTFMaterial, OwnedMaterial, DefinedMaterial>;
+struct GraphMaterialInstance
+{
+  std::shared_ptr<Extended::Materials::MaterialInstance> instance;
+};
+using MaterialSource = std::variant<GLTFMaterial, OwnedMaterial,
+                                    GraphMaterialDefinition, GraphMaterialInstance>;
 class MaterialResource : public ResourceDetail::Handle<MaterialSource>
 {
 public:
@@ -45,26 +65,23 @@ public:
   {
     return MaterialResource(OwnedMaterial{std::move(data)});
   }
-  static MaterialResource FromDefinition(std::filesystem::path path,
-      std::map<std::string, MaterialValue> parameters = {})
-  {
-    if (path.empty()) throw std::invalid_argument("Material definition requires a path");
-    return MaterialResource(DefinedMaterial{std::move(path), std::move(parameters)});
-  }
-  void SetTexture(std::string name, TextureResource texture)
-  {
-    Check();
-    if (!texture)
-      throw std::invalid_argument("Material requires a texture handle");
-    auto updated = *textures;
-    updated.insert_or_assign(std::move(name), std::move(texture));
-    Touch();
-    textures->swap(updated);
-  }
+  static MaterialResource FromGraph(std::filesystem::path path);
+  static MaterialResource FromGraph(Extended::Materials::Material material);
+  static MaterialResource FromGraphInstance(
+      std::shared_ptr<Extended::Materials::MaterialInstance> instance);
+  MaterialResource Instantiate(Extended::Materials::ParameterValues overrides = {}) const;
+  std::shared_ptr<const Extended::Materials::Material> ResolveGraph() const;
+  std::shared_ptr<const Extended::Materials::MaterialInstance> GetGraphInstance() const;
+  void SetParameter(std::string name, Extended::Materials::Value value);
+  void ResetParameter(std::string_view name);
+
+  void SetTexture(std::string name, TextureResource texture,
+                  std::optional<MaterialTextureCoordinates> coordinates = {});
+  std::optional<MaterialTextureCoordinates> GetTextureCoordinates(const std::string& name) const;
   const std::map<std::string, TextureResource>& GetTextures() const
   {
     Check();
-    return *textures;
+    return textures->handles;
   }
   TextureResource GetTexture(const std::string& name) const
   {
@@ -72,12 +89,18 @@ public:
   }
 
 private:
+  struct TextureBindings
+  {
+    std::map<std::string, TextureResource> handles;
+    std::map<std::string, MaterialTextureCoordinates> coordinates;
+  };
+
   explicit MaterialResource(MaterialSource source)
       : Handle(std::move(source)),
-        textures(std::make_shared<std::map<std::string, TextureResource>>())
+        textures(std::make_shared<TextureBindings>())
   {
   }
-  std::shared_ptr<std::map<std::string, TextureResource>> textures;
+  std::shared_ptr<TextureBindings> textures;
 };
 using MaterialHandle = MaterialResource;
 } // namespace Lighthouse

@@ -2,6 +2,7 @@
 
 #include <Lighthouse/Engine/Rendering/Graph/RenderGraph.hpp>
 #include <Lighthouse/Extended/Math/Types.hpp>
+#include <Lighthouse/Extended/Resources/Material.hpp>
 #include <cstdint>
 
 namespace Lighthouse
@@ -18,16 +19,10 @@ struct MeshPage
     Vec2 uv;
   };
 
-  struct Albedo
-  {
-    RenderGraphResource image;
-    SamplerHandle sampler;
-  };
-
   struct Draw
   {
     std::uint32_t firstIndex, indexCount;
-    std::size_t albedo;
+    MaterialHandle material;
   };
 
   MeshPageID id{};
@@ -37,12 +32,10 @@ struct MeshPage
   RenderGraphResource meshes{kInvalidGraphResource};
   RenderGraphResource instances{kInvalidGraphResource};
   RenderGraphResource transforms{kInvalidGraphResource};
-  RenderGraphResource materials{kInvalidGraphResource};
   std::uint32_t meshCount{}, instanceCount{};
-  std::uint64_t geometryRevision{}, instanceRevision{}, materialRevision{};
+  std::uint64_t geometryRevision{}, instanceRevision{};
 
   std::span<const Draw> draws;
-  std::vector<Albedo> albedos;
   std::shared_ptr<const MeshPageStorage> storage;
 };
 

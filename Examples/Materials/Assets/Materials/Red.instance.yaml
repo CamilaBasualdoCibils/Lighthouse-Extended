@@ -1,0 +1,6 @@
+version: 1
+id: example.materials.red_instance
+name: Red Instance
+material: example.materials.red
+parameters:
+  Color: [1.0, 0.0, 0.0]

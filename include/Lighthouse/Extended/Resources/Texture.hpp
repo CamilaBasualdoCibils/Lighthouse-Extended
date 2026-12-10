@@ -1,42 +1,50 @@
 #pragma once
-#include <Lighthouse/Extended/Resources/Handle.hpp>
+
 #include <Lighthouse/Extended/Resources/Image.hpp>
+
 namespace Lighthouse
 {
-struct ImageTexture
+struct FileTextureResource
 {
-  Image image;
+  FileImage file;
   SamplerDesc sampler;
 };
-struct GLTFTexture
+
+struct GLTFEmbeddedTextureResource
 {
-  std::shared_ptr<const GLTFAsset> asset;
-  std::uint32_t texture;
-  Image image;
+  std::filesystem::path path;
+  std::uint32_t imageIndex;
   SamplerDesc sampler;
 };
-using TextureSource = std::variant<ImageTexture, GLTFTexture>;
+
+using TextureSource = std::variant<FileTextureResource, GLTFEmbeddedTextureResource>;
+
 class TextureResource : public ResourceDetail::Handle<TextureSource>
 {
 public:
   TextureResource() = default;
-  static TextureResource FromImage(Image image, SamplerDesc sampler = {})
-  {
-    return TextureResource(ImageTexture{std::move(image), sampler});
-  }
-  static TextureResource FromGLTF(std::shared_ptr<const GLTFAsset> asset,
-                                  std::uint32_t index, Image image);
-  Image GetImage() const
-  {
-    return std::visit([](const auto& s) { return s.image; }, GetSource());
-  }
+
+  static TextureResource FromFile(std::filesystem::path path,
+                                  SamplerDesc sampler = {},
+                                  ImageLoadOptions options = {});
+  static TextureResource FromGLTFEmbedded(std::filesystem::path path,
+                                         std::uint32_t imageIndex,
+                                         SamplerDesc sampler = {});
+
+  // Creating a handle never performs file IO. Resolve decodes its pixels on demand.
+  ImageData Resolve() const;
   SamplerDesc GetSampler() const
   {
-    return std::visit([](const auto& s) { return s.sampler; }, GetSource());
+    return std::visit([](const auto& source) { return source.sampler; }, GetSource());
   }
 
 private:
-  explicit TextureResource(TextureSource source) : Handle(std::move(source)) {}
+  friend class SceneResource;
+  explicit TextureResource(TextureSource source, std::shared_ptr<const GLTFAsset> parsedAsset = {})
+      : Handle(std::move(source)), parsedAsset(std::move(parsedAsset)) {}
+
+  std::shared_ptr<const GLTFAsset> parsedAsset;
 };
+
 using TextureHandle = TextureResource;
 } // namespace Lighthouse

@@ -1,4 +1,5 @@
 #include <Lighthouse/Extended/Resources/Scene.hpp>
+#include "SceneMaterialImport.hpp"
 #include <Lighthouse/Extended/World/Entity/Camera.hpp>
 #include <Lighthouse/Extended/World/Entity/MeshRender.hpp>
 #include <Lighthouse/Extended/World/Entity/Transform.hpp>
@@ -6,17 +7,22 @@
 
 namespace Lighthouse
 {
-TextureResource
-TextureResource::FromGLTF(std::shared_ptr<const GLTFAsset> asset,
-                          std::uint32_t index, Image image)
+namespace
 {
-  if (!asset || index >= asset->textures.size())
-    throw std::out_of_range("glTF texture index");
-  const auto& texture = asset->textures[index];
+GLTFScene LoadGLTFSource(std::filesystem::path path)
+{
+  if (path.empty())
+    throw std::invalid_argument("Scene resource requires a glTF path");
+  auto asset = std::make_shared<const GLTFAsset>(Assets::ParseGLTF(path));
+  return {std::move(path), std::move(asset)};
+}
+
+SamplerDesc ReadTextureSampler(const GLTFAsset& asset, const TextureAsset& texture)
+{
   SamplerDesc sampler;
   if (texture.sampler)
   {
-    const auto& source = asset->samplers.at(*texture.sampler);
+    const auto& source = asset.samplers.at(*texture.sampler);
     auto address = [](std::uint16_t mode)
     {
       switch (mode)
@@ -69,13 +75,8 @@ TextureResource::FromGLTF(std::shared_ptr<const GLTFAsset> asset,
       throw std::invalid_argument("Invalid glTF minification filter");
     }
   }
-  const auto imageSource = image.GetSource();
-  const auto* gltfImage = std::get_if<GLTFImage>(&imageSource);
-  if (!gltfImage || gltfImage->asset != asset ||
-      gltfImage->image != texture.image)
-    throw std::invalid_argument("Texture image does not match glTF source");
-  return TextureResource(
-      GLTFTexture{std::move(asset), index, std::move(image), sampler});
+  return sampler;
+}
 }
 
 struct SceneResource::Catalog
@@ -84,43 +85,74 @@ struct SceneResource::Catalog
   std::vector<MaterialResource> materials;
   std::vector<TextureResource> textures;
   std::vector<Image> images;
-  MaterialResource defaultMaterial = MaterialResource::FromData();
+  MaterialResource defaultMaterial;
 };
 
 std::shared_ptr<const SceneResource::Catalog>
-SceneResource::BuildCatalog(const SceneSource& source)
+SceneResource::BuildCatalog(const GLTFScene& scene, const SceneLoadOptions& options)
 {
-  const auto asset = std::get<GLTFScene>(source).asset;
+  const auto& asset = scene.asset;
   auto catalog = std::make_shared<Catalog>();
   for (std::uint32_t i = 0; i < asset->images.size(); ++i)
     catalog->images.push_back(Image::FromGLTF(asset, i));
-  for (std::uint32_t i = 0; i < asset->textures.size(); ++i)
-    catalog->textures.push_back(TextureResource::FromGLTF(
-        asset, i, catalog->images.at(asset->textures[i].image)));
-  for (std::uint32_t i = 0; i < asset->materials.size(); ++i)
+  for (const auto& texture : asset->textures)
   {
-    auto material = MaterialResource::FromGLTF(asset, i);
-    const auto& data = asset->materials[i];
-    auto bind = [&](const char* name, const auto& info)
-    {
-      if (info)
-        material.SetTexture(name, catalog->textures.at(info->texture));
-    };
-    bind("baseColor", data.baseColorTexture);
-    bind("metallicRoughness", data.metallicRoughnessTexture);
-    bind("normal", data.normalTexture);
-    bind("occlusion", data.occlusionTexture);
-    bind("emissive", data.emissiveTexture);
-    catalog->materials.push_back(std::move(material));
+    const auto sampler = ReadTextureSampler(*asset, texture);
+    const auto& image = asset->images.at(texture.image);
+    if (const auto* file = std::get_if<std::filesystem::path>(&image.data))
+      catalog->textures.push_back(TextureResource::FromFile(*file, sampler));
+    else
+      catalog->textures.push_back(TextureResource(
+          GLTFEmbeddedTextureResource{scene.path, texture.image, sampler},
+          asset));
   }
   for (std::uint32_t i = 0; i < asset->primitives.size(); ++i)
   {
     const auto material = asset->primitives[i].material;
-    if (material && *material >= catalog->materials.size())
+    if (material && *material >= asset->materials.size())
       throw std::out_of_range("glTF material index");
+    if (!material && !catalog->defaultMaterial)
+      catalog->defaultMaterial = SceneMaterialImport::UnassignedMaterial();
     catalog->models.push_back(ModelResource::FromGLTF(asset, i));
   }
+
+  const auto descriptions = SceneMaterialImport::DescribeGLTFMaterials(
+      scene.path, *asset, catalog->textures);
+  auto defaultImporter = [](const ImportedMaterialDescription& description)
+  {
+    return SceneMaterialImport::ImportDefault(description);
+  };
+  catalog->materials.reserve(descriptions.size());
+  for (const auto& description : descriptions)
+  {
+    auto material = options.materialImporter ? options.materialImporter(description)
+                                             : defaultImporter(description);
+    if (!material)
+      throw std::invalid_argument("Material importer returned an empty handle for '" + description.name + "'");
+    catalog->materials.push_back(std::move(material));
+  }
   return catalog;
+}
+
+SceneResource SceneResource::FromGLTF(std::filesystem::path path, const SceneLoadOptions& options)
+{
+  auto source = LoadGLTFSource(std::move(path));
+  auto catalog = BuildCatalog(source, options);
+  return SceneResource(std::make_shared<State>(State{
+      ResourceDetail::nextID.fetch_add(1, std::memory_order_relaxed), 1,
+      std::move(source), std::move(catalog)}));
+}
+
+void SceneResource::UpdateGLTF(std::filesystem::path path, const SceneLoadOptions& options)
+{
+  if (m_state->revision == std::numeric_limits<std::uint64_t>::max())
+    throw std::overflow_error("Scene resource revision exhausted");
+  auto source = LoadGLTFSource(std::move(path));
+  auto catalog = BuildCatalog(source, options);
+  static_assert(std::is_nothrow_move_assignable_v<SceneSource>);
+  m_state->source = std::move(source);
+  m_state->catalog = std::move(catalog);
+  ++m_state->revision;
 }
 
 Scene SceneResource::GetDefaultScene() const

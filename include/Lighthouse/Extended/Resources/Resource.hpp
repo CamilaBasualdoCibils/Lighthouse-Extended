@@ -28,9 +28,15 @@ public:
   using MaterialHandle = Lighthouse::MaterialHandle;
   using TextureHandle = Lighthouse::TextureHandle;
   using TextureSource = Lighthouse::TextureSource;
-  static Scene LoadScene(std::filesystem::path path)
+  using FileTexture = Lighthouse::FileTextureResource;
+  using GLTFEmbeddedTexture = Lighthouse::GLTFEmbeddedTextureResource;
+  static Scene LoadScene(std::filesystem::path path, const SceneLoadOptions& options = {})
   {
-    return Scene::FromGLTF(std::move(path));
+    return Scene::FromGLTF(std::move(path), options);
+  }
+  static Material LoadMaterial(std::filesystem::path path)
+  {
+    return Material::FromGraph(std::move(path));
   }
   static Image LoadImage(std::filesystem::path path,
                          ImageLoadOptions options = {})
@@ -41,11 +47,13 @@ public:
                              SamplerDesc sampler = {},
                              ImageLoadOptions options = {})
   {
-    return Texture::FromImage(LoadImage(std::move(path), options), sampler);
+    return Texture::FromFile(std::move(path), sampler, options);
   }
-  static Texture LoadTexture(Image image, SamplerDesc sampler = {})
+  static Texture LoadEmbeddedTexture(std::filesystem::path gltf,
+                                     std::uint32_t imageIndex,
+                                     SamplerDesc sampler = {})
   {
-    return Texture::FromImage(std::move(image), sampler);
+    return Texture::FromGLTFEmbedded(std::move(gltf), imageIndex, sampler);
   }
 };
 } // namespace Lighthouse

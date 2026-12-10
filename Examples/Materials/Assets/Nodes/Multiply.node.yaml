@@ -1,0 +1,12 @@
+version: 1
+id: example.math.multiply
+name: Multiply
+category: Math
+inputs:
+  A: {type: float3, default: [1.0, 1.0, 1.0]}
+  B: {type: float3, default: [1.0, 1.0, 1.0]}
+outputs:
+  Result: {type: float3}
+implementation:
+  code: |
+    Result = A * B;

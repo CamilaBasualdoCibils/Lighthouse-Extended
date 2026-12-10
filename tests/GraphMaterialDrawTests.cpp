@@ -1,0 +1,195 @@
+#include <Lighthouse/Engine/Rendering/RenderGraphComposer.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Unlit/UnlitRenderFeature.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Wireframe/WireframeRenderFeature.hpp>
+#include <Lighthouse/Extended/Rendering/Renderer.hpp>
+#include <Lighthouse/Extended/Resources/Resource.hpp>
+#include <Lighthouse/Extended/World/Entity/MeshRender.hpp>
+#include <Lighthouse/Extended/World/Entity/Transform.hpp>
+
+#ifdef LIGHTHOUSE_TEST_OPENGL
+#include <Lighthouse/Backends/Render/OpenGL/OpenGLBackend.hpp>
+#endif
+#ifdef LIGHTHOUSE_TEST_VULKAN
+#include <Lighthouse/Backends/Render/Vulkan/VulkanBackend.hpp>
+#endif
+
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+namespace
+{
+using namespace Lighthouse;
+namespace Graph = Extended::Materials;
+constexpr std::uint32_t size = 64;
+
+void Check(bool condition, std::string_view message)
+{
+  if (!condition)
+    throw std::runtime_error(std::string(message));
+}
+
+void Run(std::unique_ptr<IRenderDevice> device)
+{
+  auto materials = std::make_shared<Graph::MaterialSystem>();
+  materials->RegisterBuiltins();
+  auto red = materials->LoadMaterial(
+      std::filesystem::path(LIGHTHOUSE_MATERIALS_ASSETS) / "Materials/Red.material.yaml");
+  const auto fileTexture = TextureResource::FromFile(LIGHTHOUSE_FILE_TEXTURE_FIXTURE);
+  red->SetTexture("detail", fileTexture, MaterialTextureCoordinates{.channel = 2});
+  auto paint = red->Instantiate({{"Color", Vec3{1, 0, 0}}});
+
+  Check(paint->GetTexture("detail") == fileTexture, "Instance lost its material's texture reference");
+  auto yamlPaint = materials->LoadMaterialInstance(
+      std::filesystem::path(LIGHTHOUSE_MATERIALS_ASSETS) / "Materials/Red.instance.yaml", red);
+  Check(yamlPaint->GetTexture("detail") == fileTexture, "YAML instance lost its material's texture reference");
+  const auto yamlCoordinates = yamlPaint->GetTextureCoordinates("detail");
+  Check(yamlCoordinates && yamlCoordinates->channel == 2, "YAML instance lost its material's UV channel");
+
+  const auto directory = std::filesystem::temp_directory_path() /
+      ("lighthouse-import-draw-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directory(directory);
+  struct Cleanup
+  {
+    std::filesystem::path directory;
+    ~Cleanup() { std::error_code error; std::filesystem::remove_all(directory, error); }
+  } cleanup{directory};
+  std::filesystem::copy_file(LIGHTHOUSE_FILE_TEXTURE_FIXTURE, directory / "color.png");
+  const auto assetPath = directory / "material.gltf";
+  std::ofstream(assetPath) << R"({
+    "asset":{"version":"2.0"},
+    "extensionsUsed":["KHR_materials_unlit"],
+    "images":[{"uri":"color.png"}],
+    "textures":[{"source":0}],
+    "materials":[{"extensions":{"KHR_materials_unlit":{}},
+                  "pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]
+  })";
+  auto texturedMaterial = Resource::LoadScene(assetPath).GetMaterials().at(0);
+
+  Mesh3D quad;
+  quad.vertices = {{{-.32f, -.65f, .5f}, {0, 0, 1}, {0, 0}},
+                   {{.32f, -.65f, .5f}, {0, 0, 1}, {1, 0}},
+                   {{.32f, .65f, .5f}, {0, 0, 1}, {1, 1}},
+                   {{-.32f, .65f, .5f}, {0, 0, 1}, {0, 1}}};
+  quad.indices = {0, 1, 2, 0, 2, 3};
+  auto model = ModelResource::FromData(std::move(quad));
+  Scene scene("Graph material on MeshRender");
+  auto graphEntity = scene.CreateEntity("Graph Unlit");
+  graphEntity.Add<Transform>().SetPos({.55f, 0, 0});
+  graphEntity.Add<MeshRender>(model, paint);
+  auto texturedEntity = scene.CreateEntity("Textured Unlit");
+  texturedEntity.Add<Transform>().SetPos({-.55f, 0, 0});
+  texturedEntity.Add<MeshRender>(model, texturedMaterial);
+  auto solidEntity = scene.CreateEntity("Solid Unlit");
+  solidEntity.Add<Transform>();
+  solidEntity.Add<MeshRender>(model, MaterialResource::FromData({.baseColorFactor = {0, 0, 1, 1}}));
+
+  RenderGraphComposer composer(std::move(device));
+  auto& gpu = *composer.GetRenderDevice();
+  auto provider = std::make_shared<SceneProvider>(gpu);
+  provider->AddProvider<SceneMeshView>(true);
+  provider->SetScene(std::move(scene));
+  const auto technique = composer.AddTechnique<Renderer>();
+  auto& view = composer.GetTechnique(technique)->CreateGraphOutputView();
+  view.SetViewFamily(RenderViewFamily{{RenderViewData{.id = 1, .resolution = {size, size}}}});
+  view.SetRenderFeature<UnlitRenderFeature>(provider, materials);
+
+  auto& wireView = composer.GetTechnique(technique)->CreateGraphOutputView();
+  wireView.SetViewFamily(RenderViewFamily{{RenderViewData{.id = 2, .resolution = {size, size}}}});
+  wireView.SetRenderFeature<WireframeRenderFeature>(provider);
+
+  ImageHandle rendered{}, wireframe{};
+  composer.AddLambdaTechnique([&](TechniqueBuildContext& context)
+  {
+    struct Readback { RenderGraphResource color, edges; };
+    const auto color = view.GetResult().outputs.at(UnlitRenderFeature::ColorOutput).front().image;
+    const auto edges = wireView.GetResult().outputs.at(WireframeRenderFeature::ColorOutput).front().image;
+    context.graph.AddPass<Readback>("Readback Unlit material",
+        [color, edges](RenderGraph::Builder& builder, Readback& pass)
+        {
+          pass.color = builder.Read(color);
+          pass.edges = builder.Read(edges);
+          builder.SetSideEffect();
+        },
+        [&](const Readback& pass, FrameGraphPassResources& resources,
+            RenderGraphExecutePassContext&)
+        {
+          rendered = resources.get<RenderGraphImage>(pass.color).handle;
+          wireframe = resources.get<RenderGraphImage>(pass.edges).handle;
+        });
+  });
+  composer.Compile();
+
+  const auto pixel = [&](std::uint32_t x)
+  {
+    composer.Render();
+    gpu.WaitIdle();
+    Check(bool(rendered), "Unlit feature did not produce an output image");
+    const auto pixels = gpu.ReadImage(rendered);
+    Check(pixels.size() == size * size * 4, "Expected an RGBA8 output image");
+    const auto index = (size / 2 * size + x) * 4;
+    return std::array{std::to_integer<unsigned>(pixels[index]),
+                      std::to_integer<unsigned>(pixels[index + 1]),
+                      std::to_integer<unsigned>(pixels[index + 2]),
+                      std::to_integer<unsigned>(pixels[index + 3])};
+  };
+  Check(pixel(50) == std::array{255u, 0u, 0u, 255u}, "Expected opaque red graph material");
+  const auto textured = pixel(18);
+  const auto near = [&textured](std::array<int, 3> expected)
+  {
+    for (std::size_t channel = 0; channel < expected.size(); ++channel)
+      if (std::abs(int(textured[channel]) - expected[channel]) > 1)
+        return false;
+    return true;
+  };
+  // Vulkan encodes the output to sRGB. The OpenGL framebuffer returns linear bytes.
+  Check((near({64, 128, 192}) || near({13, 55, 134})) && textured[3] == 255u,
+        "Expected Unlit to sample the material's file texture, got (" +
+            std::to_string(textured[0]) + ", " + std::to_string(textured[1]) + ", " +
+            std::to_string(textured[2]) + ", " + std::to_string(textured[3]) + ")");
+  Check(pixel(32) == std::array{0u, 0u, 255u, 255u}, "Expected an untextured blue material");
+  paint->SetParameter("Color", Vec3(0, 1, 0));
+  Check(pixel(50) == std::array{0u, 255u, 0u, 255u}, "Expected green after changing the instance");
+  Check(!view.NeedsRebuild(), "Changing a material parameter invalidated the pipeline");
+  const auto wirePixels = gpu.ReadImage(wireframe);
+  Check(wirePixels.size() == size * size * 4, "Wireframe did not produce an RGBA8 image");
+  bool foundEdge = false;
+  for (std::size_t offset = 0; offset < wirePixels.size(); offset += 4)
+    foundEdge |= std::to_integer<unsigned>(wirePixels[offset + 2]) > 230;
+  Check(foundEdge, "Wireframe did not draw the mesh with its own shader");
+}
+}
+
+int main(int argc, char** argv)
+try
+{
+  const auto name = argc > 1 ? std::string_view(argv[1]) : std::string_view{};
+  std::unique_ptr<Lighthouse::IGraphicsBackend> backend;
+#ifdef LIGHTHOUSE_TEST_OPENGL
+  if (name == "OpenGL")
+    backend = std::make_unique<Lighthouse::OpenGLBackend>();
+#endif
+#ifdef LIGHTHOUSE_TEST_VULKAN
+  if (name == "Vulkan")
+    backend = std::make_unique<Lighthouse::VulkanBackend>();
+#endif
+  Check(bool(backend), "Requested graphics backend was not compiled");
+  std::string diagnostic;
+  if (!backend->Initialize(diagnostic))
+    throw std::runtime_error(diagnostic);
+  Run(backend->CreateDevice({.applicationName = "Lighthouse graph material test",
+      .queues = {{.capabilities = Lighthouse::RenderQueueCapability::Graphics |
+                                  Lighthouse::RenderQueueCapability::Transfer,
+                  .minCount = 1}}}));
+  backend->Shutdown();
+  std::cout << name << " drew a red graph material through MeshRender and updated it to green.\n";
+  return 0;
+}
+catch (const std::exception& error)
+{
+  std::cerr << error.what() << '\n';
+  return 1;
+}
