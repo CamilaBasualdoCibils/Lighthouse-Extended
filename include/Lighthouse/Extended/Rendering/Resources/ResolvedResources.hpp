@@ -1,6 +1,6 @@
 #pragma once
 
-#include <Lighthouse/Engine/Rendering/RenderTypes.hpp>
+#include <Lighthouse/Engine/Rendering/RenderMesh.hpp>
 #include <memory>
 #include <vector>
 
@@ -30,8 +30,8 @@ struct ResolvedMesh
 {
   BufferHandle vertices;
   BufferHandle indices;
-  BufferHandle wireIndices;
-  std::uint32_t vertexCount{}, indexCount{}, wireIndexCount{};
+  std::uint32_t vertexCount{}, indexCount{};
+  AABB bounds;
 };
 
 struct GpuMaterialAllocation;

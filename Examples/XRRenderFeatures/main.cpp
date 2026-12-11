@@ -1,3 +1,5 @@
+#include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Scene/BasicSceneProvider.hpp>
 #include "Lighthouse/Engine/Assets/TextureLoading.hpp"
 #include "Lighthouse/Extended/Resources/SceneLoadOptions.hpp"
 #include <Lighthouse/Backends/IO/GLFW/GLFWBackend.hpp>
@@ -11,7 +13,6 @@
 #include <Lighthouse/Engine/Rendering/RenderGraphComposer.hpp>
 #include <Lighthouse/Engine/Rendering/XRView.hpp>
 #include <Lighthouse/Extended/Core/ApplicationExtended.hpp>
-#include <Lighthouse/Extended/Rendering/Feature/Scene/SceneProvider.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Unlit/UnlitRenderFeature.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Forward/ForwardRenderFeature.hpp>
 #include <Lighthouse/Extended/World/Entity/Light.hpp>
@@ -54,10 +55,10 @@ constexpr float stickDeadZone = 0.2f;
 class CardStencilView final : public IRenderView
 {
 public:
-  CardStencilView(XRView& xr, const RenderViewFamily& frame,
+  CardStencilView(XRView& xr, const GraphOutputView& output,
                   const std::array<Mat4, 3>& cards,
                   const std::optional<Mat4>* wrist)
-      : xr(xr), frame(frame), cards(cards), wrist(wrist)
+      : xr(xr), output(output), cards(cards), wrist(wrist)
   {
   }
 
@@ -98,14 +99,15 @@ public:
                                          FrameGraphPassResources& resources,
                                          RenderGraphExecutePassContext& execute)
           {
-            if (!frame.active)
+            const auto frame = output.CameraViews();
+            if (!frame || !frame->active)
               return;
             const auto& eye = draw->eyes[i];
             std::array<Mat4, 4> mvp;
             for (std::size_t card = 0; card < cards.size(); ++card)
-              mvp[card] = frame.views[i].ViewProjection() * cards[card];
+              mvp[card] = frame->views[i].ViewProjection() * cards[card];
             mvp.back() = wrist && wrist->has_value()
-                             ? frame.views[i].ViewProjection() * **wrist
+                             ? frame->views[i].ViewProjection() * **wrist
                              : Mat4(0);
             auto mapped = draw->device.MapMemory(eye.matrices);
             std::memcpy(mapped.data(), mvp.data(), sizeof(mvp));
@@ -159,7 +161,8 @@ public:
                 const Pass& data, FrameGraphPassResources& resources,
                 RenderGraphExecutePassContext& execute)
             {
-              if (!frame.active)
+              const auto frame = output.CameraViews();
+            if (!frame || !frame->active)
                 return;
               const auto mask =
                   resources.get<RenderGraphImage>(data.mask).viewHandle;
@@ -226,7 +229,8 @@ public:
                 const Pass& data, FrameGraphPassResources& resources,
                 RenderGraphExecutePassContext& execute)
             {
-              if (!frame.active || !wrist->has_value())
+              const auto frame = output.CameraViews();
+              if (!frame || !frame->active || !wrist->has_value())
                 return;
               const auto image =
                   resources.get<RenderGraphImage>(data.timing).viewHandle;
@@ -428,7 +432,7 @@ private:
   };
 
   XRView& xr;
-  const RenderViewFamily& frame;
+  const GraphOutputView& output;
   const std::array<Mat4, 3>& cards;
   const std::optional<Mat4>* wrist;
   std::shared_ptr<CardDraw> gpu;
@@ -437,104 +441,6 @@ private:
 
 // The example's interaction meshes are fixed. Only their transform data
 // changes.
-class TrackedObjectsView final : public IMeshView
-{
-public:
-  ~TrackedObjectsView() override
-  {
-    if (buffer)
-      device->DestroyBuffer(buffer);
-  }
-
-  void SetScene(IRenderDevice& renderDevice, const Scene& objects) override
-  {
-    if (scene)
-      throw std::logic_error("Tracked objects are initialized once");
-    geometry.SetScene(renderDevice, objects);
-    scene = objects;
-    device = &renderDevice;
-  }
-
-  std::span<const MeshPage> BuildGraph(RenderGraph& graph) override
-  {
-    const auto pages = geometry.BuildGraph(graph);
-    if (pages.empty())
-      return {};
-    if (pages.size() != 1 ||
-        pages.front().instanceCount != pages.front().draws.size())
-      throw std::logic_error("Tracked objects require a single mesh page with "
-                             "one instance per draw");
-
-    page = pages.front();
-    if (!buffer)
-    {
-      const auto& registry = scene->Registry();
-      std::map<std::uint64_t, entt::entity> entityByMaterial;
-      for (const auto entity : registry.view<MeshRender, Transform>())
-      {
-        const auto& mesh = registry.get<MeshRender>(entity);
-        if (mesh.visible && mesh.mesh)
-        {
-          // Each marker and card has a material handle unique to that object.
-          if (!mesh.material ||
-              !entityByMaterial.emplace(mesh.material.GetID(), entity).second)
-            throw std::logic_error(
-                "Each tracked object requires a unique material handle");
-          if (registry.get<Transform>(entity).HasParent())
-            throw std::logic_error(
-                "Tracked objects require world-space transforms");
-        }
-      }
-      for (const auto& draw : page.draws)
-        entities.push_back(entityByMaterial.at(draw.material.GetID()));
-      matrices.resize(entities.size());
-      const auto data = GatherTransforms();
-      buffer = device->CreateBuffer(
-          {.size = data.size(),
-           .usage = BufferUsage::Storage,
-           .initialData = data,
-           .memory = {.requiredAccess =
-                          MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
-    }
-
-    // SceneMeshView's instance record indexes its transform by draw order.
-    // Keep the original geometry and instance table, backed by writable poses.
-    page.transforms = graph.Import(
-        "Tracked object transforms",
-        ImportedRenderGraphBuffer::Desc{.size = matrices.size() * sizeof(Mat4),
-                                        .usage = BufferUsage::Storage},
-        ImportedRenderGraphBuffer{buffer});
-    return {&page, 1};
-  }
-
-  void UpdateTransforms()
-  {
-    if (!buffer)
-      return;
-    const auto data = GatherTransforms();
-    auto mapped = device->MapMemory(buffer);
-    std::memcpy(mapped.data(), data.data(), data.size());
-    device->FlushMappedMemoryRange(buffer, 0, data.size());
-    device->UnmapMemory(buffer);
-  }
-
-private:
-  std::span<const std::byte> GatherTransforms()
-  {
-    const auto& registry = scene->Registry();
-    for (std::size_t i = 0; i < entities.size(); ++i)
-      matrices[i] = registry.get<Transform>(entities[i]).GetMatrix();
-    return std::as_bytes(std::span(matrices));
-  }
-
-  SceneMeshView geometry;
-  std::optional<Scene> scene;
-  IRenderDevice* device{};
-  BufferHandle buffer{};
-  MeshPage page;
-  std::vector<entt::entity> entities;
-  std::vector<Mat4> matrices;
-};
 
 class XRRenderFeatures final : public IApplicationExtended
 {
@@ -802,13 +708,11 @@ class XRRenderFeatures final : public IApplicationExtended
   std::array<Hand, 2> hands;
   std::array<Entity, 3> panels;
   std::vector<std::shared_ptr<IInputDevice>> devices;
-  TrackedObjectsView* interactionMeshes{};
   std::shared_ptr<InputAction> move;
   Vec3 worldOffset{0};
   Vec3 walkForward{0, 0, -1};
   float frameDelta{};
   bool placed{};
-  RenderViewFamily frameViews;
   std::array<Mat4, 3> cardTransforms{Mat4(0), Mat4(0), Mat4(0)};
 
   void OnStartExtended() override
@@ -851,8 +755,8 @@ class XRRenderFeatures final : public IApplicationExtended
       std::cout << "XR target: " << target.width << 'x' << target.height
                 << ", format " << static_cast<int>(target.format) << '\n';
 
-    auto* xr = composer.GetView<XRView>(
-        composer.CreateView<XRView>(std::move(session)));
+    const auto xrHandle = composer.CreateView<XRView>(std::move(session));
+    auto* xr = composer.GetView<XRView>(xrHandle);
     auto* window = composer.GetView<WindowView>(
         composer.CreateWindowView({.title = "XRRenderFeatures"}));
      /* auto scene = Resource::LoadScene(
@@ -912,15 +816,7 @@ auto curtains =
     auto& wireframe = GetRenderer().CreateGraphOutputView();
     auto& forward = GetRenderer().CreateGraphOutputView();
     auto& unlit = GetRenderer().CreateGraphOutputView();
-    auto& device = *composer.GetRenderDevice();
-    auto unlitProvider = std::make_shared<SceneProvider>(device);
-    auto wireProvider = std::make_shared<SceneProvider>(device);
-    auto courtyardMeshes = std::make_shared<SceneMeshView>(true);
-    wireProvider->AddProvider(courtyardMeshes);
-    unlitProvider->AddProvider(courtyardMeshes);
-    auto forwardProvider = std::make_shared<SceneProvider>(device);
-    forwardProvider->AddProvider(courtyardMeshes);
-    auto& forwardLights = forwardProvider->AddProvider<SceneLightView>();
+    objects = scene;
     const auto input = GetInputSystem().CreateActionSet("Controller panels");
     CreateInteractionEntities();
     for (std::size_t i = 0; i < hands.size(); ++i)
@@ -944,65 +840,37 @@ auto curtains =
     if (controllers[0])
       move->Bind(controllers[0], InputControl::Axis2D(XRControl::Thumbstick));
     input->SetEnabled(true);
-    courtyardMeshes->SetScene(device, scene);
-    forwardLights.SetScene(device, scene);
-    interactionMeshes = &unlitProvider->AddProvider<TrackedObjectsView>();
-    interactionMeshes->SetScene(device, objects);
-    wireframe.SetRenderFeature<WireframeRenderFeature>(std::move(wireProvider));
-    unlit.SetRenderFeature<UnlitRenderFeature>(std::move(unlitProvider));
-    forward.SetRenderFeature<ForwardRenderFeature>(std::move(forwardProvider));
+    auto camera = scene.CreateEntity("Courtyard tracking origin");
+    camera.Add<Transform>().SetPos(TrackingOrigin());
+    std::get<CameraAsset::Perspective>(camera.Add<CameraComponent>().projection).znear = .05f;
+    GetRenderer().SetSceneProvider(std::make_shared<BasicSceneProvider>(scene));
+    GetRenderer().BindCamera(camera, xrHandle, wireframe);
+    GetRenderer().BindCamera(camera, xrHandle, forward);
+    GetRenderer().BindCamera(camera, xrHandle, unlit);
+    wireframe.SetRenderFeature<WireframeRenderFeature>();
+    unlit.SetRenderFeature<UnlitRenderFeature>();
+    forward.SetRenderFeature<ForwardRenderFeature>();
 
-    wireframe.SetViewFamily(
-        [this, xr]
-        {
-          RenderViewFamily family;
-          family.grouping = RenderViewGrouping::Stereo;
-          const auto targets = xr->Targets();
-          const auto projections = xr->GetProjectionViews();
-          family.active =
-              !projections.empty() && projections.size() == targets.size();
-          if (family.active)
-          {
-            GetInputSystem().Update();
-            const auto& head = projections.front().projection.pose;
-            if (head.orientationValid)
-              UpdateLocomotion(head.orientation, frameDelta);
-            frameDelta = 0;
-            UpdateInteraction(*xr, projections);
-            // PrepareFrame runs after the composer retires the previous frame.
-            interactionMeshes->UpdateTransforms();
-            for (std::size_t i = 0; i < panels.size(); ++i)
-              cardTransforms[i] = panels[i].Get<Transform>().GetMatrix();
-          }
+    GetRenderer().SetFrameUpdate([this, xr, camera]() mutable
+    {
+      const auto projections = xr->Views();
+      const bool active = !projections.empty() && projections.size() == xr->Targets().size();
+      if (active)
+      {
+        GetInputSystem().Update();
+        const auto& head = projections.front().projection.pose;
+        if (head.orientationValid)
+          UpdateLocomotion(head.orientation, frameDelta);
+        frameDelta = 0;
+        camera.Get<Transform>().SetPos(TrackingOrigin());
+        UpdateInteraction(*xr, projections);
+        for (std::size_t i = 0; i < panels.size(); ++i)
+          cardTransforms[i] = panels[i].Get<Transform>().GetMatrix();
+      }
 #ifdef LIGHTHOUSE_IMGUI
-          UpdateWristPanel(*xr, family.active
-                                    ? projections
-                                    : std::span<const XRProjectionView>{});
+      UpdateWristPanel(*xr, active ? projections : std::span<const XRProjectionView>{});
 #endif
-          for (std::size_t i = 0; i < targets.size(); ++i)
-          {
-            RenderViewData view{
-                .id = i + 1,
-                .resolution = {targets[i].width, targets[i].height},
-                .role = i == 0 ? RenderViewRole::LeftEye
-                               : RenderViewRole::RightEye};
-            if (family.active)
-            {
-              const auto& eye = projections[i].projection;
-              // OpenXR LOCAL starts at head height. Place it above the
-              // courtyard floor.
-              const auto origin = TrackingOrigin();
-              view.view = eye.GetViewMatrix() * glm::translate(Mat4(1), -origin);
-              view.cameraPosition = eye.pose.position + origin;
-              view.projection = eye.GetProjectionMatrix(0.05f, 100.f);
-            }
-            family.views.push_back(view);
-          }
-          frameViews = std::move(family);
-          return frameViews;
-        });
-    unlit.SetViewFamily([this] { return frameViews; });
-    forward.SetViewFamily([this] { return frameViews; });
+    });
     const std::optional<Mat4>* wrist = nullptr;
 #ifdef LIGHTHOUSE_IMGUI
     ImGuiRenderTargetView* timing = nullptr;
@@ -1017,7 +885,7 @@ auto curtains =
 #endif
     auto* masks =
         composer.GetView<CardStencilView>(composer.CreateView<CardStencilView>(
-            *xr, frameViews, cardTransforms, wrist));
+            *xr, wireframe, cardTransforms, wrist));
 
     composer.AddLambdaTechnique(
         [xr, window, masks, &wireframe, &unlit, &forward

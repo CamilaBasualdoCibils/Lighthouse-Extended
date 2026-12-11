@@ -2,7 +2,7 @@
 
 #include <Lighthouse/Extended/EmbeddedResources.hpp>
 #include <Lighthouse/Extended/Rendering/Resources/BindlessResourceTable.hpp>
-#include <Lighthouse/Extended/Rendering/Resources/ResourceResolver.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Scene/BasicSceneProvider.hpp>
 #include <Lighthouse/Extended/Rendering/Shaders/SlangCompiler.hpp>
 
 #include <algorithm>
@@ -44,8 +44,8 @@ struct Pipeline
 class ForwardDraw
 {
 public:
-  ForwardDraw(IRenderDevice& device, std::shared_ptr<ResourceResolver> resolver)
-      : m_device(device), m_resolver(std::move(resolver)) {}
+  ForwardDraw(IRenderDevice& device, std::shared_ptr<BasicSceneProvider> resolver)
+      : m_device(device), m_provider(std::move(resolver)) {}
   ~ForwardDraw()
   {
     for (auto& camera : m_cameras)
@@ -82,14 +82,13 @@ public:
       for (const auto& draw : page.draws)
       {
         auto& object = m_objects.emplace_back();
-        object.material = draw.material;
         object.instance = draw.material.GetGraphInstance();
         if (!object.instance || object.instance->GetMaterial()->shadingType != "lighthouse.lit")
           continue;
         if (!m_vertex)
           m_vertex = m_device.CreateShaderModule(Extended::CompileSlang(shader, ShaderStage::Vertex, "ForwardVS"));
         object.pipeline = &GetPipeline(materials, object.instance->GetMaterial(), shader.source, lightCount);
-        RequestMaterial(object);
+        object.future = draw.preparedMaterial;
       }
     if (!m_vertex)
       return;
@@ -136,19 +135,16 @@ public:
         auto& object = m_objects[objectIndex];
         if (!object.pipeline)
           continue;
-        if (object.revision != object.material.GetRevision())
-          RequestMaterial(object);
-        if (object.failed || object.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        if (!object.future || object.future->wait_for(std::chrono::seconds(0)) != std::future_status::ready)
           continue;
         try
         {
-          const auto& resolved = object.future.get();
+          const auto& resolved = object.future->get();
           materialBuffer = resolved.buffer;
           offsets[i] = static_cast<std::uint32_t>(resolved.offset / Graph::MaterialGpuLayout::slotBytes);
         }
         catch (const std::exception&)
         {
-          object.failed = true;
         }
       }
       if (!materialBuffer)
@@ -182,14 +178,14 @@ public:
           boundVertices = {};
           boundIndices = {};
           commands.BindDescriptorSet(0, binding.set);
-          commands.BindDescriptorSet(1, m_resolver->GetTable().GetNativeTable().GetSet());
+          commands.BindDescriptorSet(1, m_provider->GetTable().GetNativeTable().GetSet());
         }
         const auto& draw = page.draws[i];
         const auto* mesh = MeshPage::Draw::TryGet(draw.geometry);
-        if (draw.geometry.valid() && !mesh)
+        if (!mesh)
           continue;
-        const auto vertexBuffer = mesh ? mesh->vertices : buffer(page.vertices);
-        const auto indexBuffer = mesh ? mesh->indices : buffer(page.indices);
+        const auto vertexBuffer = mesh->vertices;
+        const auto indexBuffer = mesh->indices;
         if (boundVertices != vertexBuffer)
         {
           commands.BindVertexBuffer(vertexBuffer, sizeof(MeshPage::Vertex));
@@ -201,7 +197,7 @@ public:
           boundIndices = indexBuffer;
         }
         commands.SetDrawIndex(i);
-        commands.DrawIndexedRange(mesh ? mesh->indexCount : draw.indexCount, mesh ? 0 : draw.firstIndex, 0);
+        commands.DrawIndexedRange(mesh->indexCount, 0, 0);
       }
     }
   }
@@ -261,7 +257,7 @@ struct ForwardMaterialResources : IMaterialGpuResources
     pipeline->fragment = m_device.CreateShaderModule(Extended::CompileSlang(
         {"forward_material", std::move(source)}, ShaderStage::Fragment, "ForwardPS", module.dependencies));
     pipeline->layout = m_device.CreatePipelineLayout(
-        {.sets = {m_setLayout, m_resolver->GetTable().GetNativeTable().GetLayout()}, .drawIndex = true});
+        {.sets = {m_setLayout, m_provider->GetTable().GetNativeTable().GetLayout()}, .drawIndex = true});
     pipeline->handle = m_device.CreatePipeline({.vertexShader = m_vertex, .fragmentShader = pipeline->fragment,
         .vertexLayout = {.bindings = {{.stride = sizeof(MeshPage::Vertex)}}, .attributes = {
             {.location = 0, .format = VertexFormat::Float3, .offset = offsetof(MeshPage::Vertex, position)},
@@ -277,20 +273,11 @@ struct ForwardMaterialResources : IMaterialGpuResources
 
   struct Object
   {
-    MaterialHandle material;
     std::shared_ptr<const Graph::MaterialInstance> instance;
     const Pipeline* pipeline{};
-    std::shared_future<ResolvedMaterial> future;
-    std::uint64_t revision{};
-    bool failed{};
+    std::shared_ptr<std::shared_future<ResolvedMaterial>> future;
   };
 
-  void RequestMaterial(Object& object)
-  {
-    object.future = m_resolver->Resolve(object.material);
-    object.revision = object.material.GetRevision();
-    object.failed = false;
-  }
 
   struct Binding
   {
@@ -304,7 +291,7 @@ struct ForwardMaterialResources : IMaterialGpuResources
   };
 
   IRenderDevice& m_device;
-  std::shared_ptr<ResourceResolver> m_resolver;
+  std::shared_ptr<BasicSceneProvider> m_provider;
   DescriptorSetLayoutHandle m_setLayout{};
   ShaderModuleHandle m_vertex{};
   std::vector<Object> m_objects;
@@ -313,32 +300,22 @@ struct ForwardMaterialResources : IMaterialGpuResources
 };
 } // namespace
 
-ForwardRenderFeature::ForwardRenderFeature(std::shared_ptr<SceneProvider> provider,
-    std::shared_ptr<const Graph::MaterialSystem> materials)
-    : IRenderFeature(std::move(provider)), m_materials(std::move(materials))
-{
-  if (!m_materials)
-  {
-    auto builtins = std::make_shared<Graph::MaterialSystem>();
-    builtins->RegisterBuiltins();
-    m_materials = std::move(builtins);
-  }
-}
 
 RenderFeatureResult ForwardRenderFeature::BuildGraph(RenderFeatureBuildContext& context)
 {
   RenderFeatureResult result;
   auto& colors = result.outputs[ColorOutput];
-  auto pages = GetSceneProvider().BuildGraph({context.graph});
-  std::erase_if(pages, [](const MeshPage& page) { return page.draws.empty(); });
-  auto resolver = ResourceResolver::Acquire(context.device);
-  const auto uploads = resolver->BuildUploadGraph(context.graph);
-  auto draw = std::make_shared<ForwardDraw>(context.device, std::move(resolver));
-  const auto lights = GetSceneProvider().BuildLightGraph({context.graph});
-  draw->Initialize(*m_materials, pages, lights.count, context.family.views.size());
-  for (std::size_t i = 0; i < context.family.views.size(); ++i)
+  auto provider = std::dynamic_pointer_cast<BasicSceneProvider>(context.provider);
+  if (!provider)
+    throw std::invalid_argument("This render feature requires BasicSceneProvider");
+  const auto& pages = provider->Meshes();
+  const auto uploads = provider->Uploads();
+  auto draw = std::make_shared<ForwardDraw>(context.device, provider);
+  const auto lights = provider->Lights();
+  draw->Initialize(provider->Materials(), pages, lights.count, context.frame->views.size());
+  for (std::size_t i = 0; i < context.frame->views.size(); ++i)
   {
-    const auto& view = context.family.views[i];
+    const auto& view = context.frame->views[i];
     const auto size = view.resolution;
     struct Pass
     {
@@ -356,12 +333,6 @@ RenderFeatureResult ForwardRenderFeature::BuildGraph(RenderFeatureBuildContext& 
             data.lights.buffer = builder.Read(lights.buffer);
           for (auto& page : data.pages)
           {
-            if (page.geometryUploads != kInvalidGraphResource)
-              builder.Read(page.geometryUploads);
-            if (page.vertices != kInvalidGraphResource)
-              page.vertices = builder.Read(page.vertices);
-            if (page.indices != kInvalidGraphResource)
-              page.indices = builder.Read(page.indices);
             page.instances = builder.Read(page.instances);
             page.transforms = builder.Read(page.transforms);
           }

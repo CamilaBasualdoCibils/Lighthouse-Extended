@@ -1,10 +1,11 @@
+#include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Scene/BasicSceneProvider.hpp>
 #include <Lighthouse/Backends/IO/GLFW/GLFWBackend.hpp>
 #include <Lighthouse/Backends/IO/OpenXR/OpenXRBackend.hpp>
 #include <Lighthouse/Engine/Rendering/RenderGraphComposer.hpp>
 #include <Lighthouse/Engine/Rendering/XRView.hpp>
 #include <Lighthouse/Extended/Core/ApplicationExtended.hpp>
 #include <Lighthouse/Extended/Rendering/Renderer.hpp>
-#include <Lighthouse/Extended/Rendering/Feature/Scene/SceneProvider.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Unlit/UnlitRenderFeature.hpp>
 #include <Lighthouse/Extended/Resources/Resource.hpp>
 #ifdef LIGHTHOUSE_XR_EXTENDED_OPENGL
@@ -64,115 +65,58 @@ class XRExtendedBase final : public IApplicationExtended
       std::cout << "XR target: " << target.width << 'x' << target.height
                 << ", format " << static_cast<int>(target.format) << '\n';
 
-    auto* xr = composer.GetView<XRView>(composer.CreateView<XRView>(std::move(session)));
-    auto* window = composer.GetView<WindowView>(
-        composer.CreateWindowView({.title = "XRExtendedBase"}));
+    const auto xrHandle = composer.CreateView<XRView>(std::move(session));
+    auto* xr = composer.GetView<XRView>(xrHandle);
+    const auto window = composer.CreateWindowView({.title = "XRExtendedBase"});
     auto scene = Resource::LoadScene(
         std::filesystem::path(LIGHTHOUSE_XR_EXTENDED_ASSET_ROOT) / "DamagedHelmet.gltf",
         {.materialImporter = SceneMaterialImport::ImportUnlit})
                      .GetDefaultScene();
 
-    auto& output = GetRenderer().CreateView();
-    auto provider = std::make_shared<SceneProvider>(*composer.GetRenderDevice());
-    provider->AddProvider<SceneMeshView>();
-    provider->SetScene(std::move(scene));
-    output.SetRenderFeature<UnlitRenderFeature>(std::move(provider));
+    auto camera = scene.CreateEntity("XR tracking origin");
+    camera.Add<Transform>();
+    std::get<CameraAsset::Perspective>(camera.Add<CameraComponent>().projection).znear = .05f;
+    auto helmet = scene.CreateEntity("Tracked helmet");
+    helmet.Add<Transform>();
+    for (auto entity : scene.Registry().view<Transform>())
+      if (entity != camera.ID() && entity != helmet.ID() &&
+          !scene.Registry().get<Transform>(entity).HasParent())
+        scene.Registry().get<Transform>(entity).SetParent(helmet.ID());
+
+    GetRenderer().SetSceneProvider(std::make_shared<BasicSceneProvider>(std::move(scene)));
+    GetRenderer().BindCamera(camera, xrHandle).SetRenderFeature<UnlitRenderFeature>();
+    GetRenderer().BindCamera(camera, window).SetRenderFeature<UnlitRenderFeature>();
     const auto tracking = GetInputSystem().CreateActionSet("Helmet tracking");
     const auto grip = tracking->AddAction("Left grip", InputActionType::Pose);
     if (leftHand)
       grip->Bind(leftHand, InputControl::Pose(XRControl::GripPose));
     tracking->SetEnabled(true);
 
-    output.SetViewFamily([this, xr, grip]
+    GetRenderer().SetFrameUpdate([this, xr, grip, helmet]() mutable
     {
-      RenderViewFamily family;
-      family.grouping = RenderViewGrouping::Stereo;
-      const auto targets = xr->Targets();
-      const auto projections = xr->GetProjectionViews();
-      if (!projections.empty())
-        GetInputSystem().Update();
+      if (xr->Views().empty())
+        return;
+      GetInputSystem().Update();
       const auto& pose = grip->GetPose();
-      family.active = projections.size() == targets.size() &&
-                      pose.positionValid && pose.orientationValid &&
-                      pose.timestamp == xr->PredictedDisplayTime() &&
-                      pose.space == xr->ReferenceSpace();
-      const Mat4 helmet = family.active ?
+      const bool valid = pose.positionValid && pose.orientationValid &&
+                         pose.timestamp == xr->PredictedDisplayTime() &&
+                         pose.space == xr->ReferenceSpace();
+      helmet.Get<Transform>().SetMatrix(valid ?
           glm::translate(Mat4(1), pose.position) * glm::mat4_cast(pose.orientation) *
           glm::translate(Mat4(1), Vec3(0, 0.10f, -0.08f)) * glm::scale(Mat4(1), Vec3(0.08f)) :
-          Mat4(1);
-      for (std::size_t i = 0; i < targets.size(); ++i)
-      {
-        RenderViewData view{
-            .id = i + 1,
-            .resolution = {targets[i].width, targets[i].height},
-            .role = i == 0 ? RenderViewRole::LeftEye : RenderViewRole::RightEye};
-        if (family.active)
-        {
-          const auto& eye = projections[i].projection;
-          view.view = eye.GetViewMatrix() * helmet;
-          view.projection = eye.GetProjectionMatrix(0.05f, 100.f);
-        }
-        family.views.push_back(view);
-      }
-      return family;
+          glm::translate(Mat4(1), Vec3(0, 0, 1000)));
     });
 
-    composer.AddLambdaTechnique([xr, window, &output](TechniqueBuildContext& context)
-    {
-      struct Pass
-      {
-        std::vector<RenderOutputTarget> colors;
-        std::vector<RenderGraphResource> eyes;
-        RenderGraphResource window;
-      };
-      context.graph.AddPass<Pass>(
-          "Blit unlit to XR and window",
-          [&](RenderGraph::Builder& builder, Pass& pass)
-          {
-            pass.colors = output.GetResult().outputs.at(UnlitRenderFeature::ColorOutput);
-            for (auto& color : pass.colors)
-              color.image = builder.Read(color.image);
-            for (auto eye : xr->TargetResources())
-              pass.eyes.push_back(builder.Write(eye));
-            pass.window = builder.Write(window->GetAcquiredImageAsRGResource());
-            builder.SetSideEffect();
-          },
-          [window](const Pass& pass, FrameGraphPassResources& resources,
-                   RenderGraphExecutePassContext& execute)
-          {
-            const auto blit = [&](const RenderOutputTarget& color,
-                                  RenderGraphResource target, UVec2 size)
-            {
-              const auto& dst = resources.get<ImportedOutputImage>(target);
-              if (!dst.currentImage || !size.x || !size.y)
-                return;
-              const auto& src = resources.get<RenderGraphImage>(color.image);
-              auto& commands = *execute.commandList;
-              TransitionImage(commands, src.handle, src.layout, ImageLayout::TransferSource,
-                              src.subresource);
-              TransitionImage(commands, dst.currentImage, dst.layout,
-                              ImageLayout::TransferDestination);
-              commands.BlitImage(src.handle, dst.currentImage,
-                  {.srcOffsets = {UVec3(0), UVec3(color.viewport.width, color.viewport.height, 1)},
-                   .dstOffsets = {UVec3(0), UVec3(size, 1)}},
-                  ImageFilter::Nearest);
-            };
-
-            for (std::size_t i = 0; i < pass.eyes.size(); ++i)
-              blit(pass.colors[i], pass.eyes[i],
-                   {pass.colors[i].viewport.width, pass.colors[i].viewport.height});
-            if (!pass.colors.empty())
-            {
-              const auto size = window->GetWindow()->GetFramebufferSize();
-              blit(pass.colors.front(), pass.window, {size.width, size.height});
-            }
-          });
-    });
     composer.Compile();
   }
 
 public:
-  void OnUpdate(float) override { GetComposer().Render(); }
+  void OnUpdate(float) override
+  {
+    if (GetRenderer().NeedsRebuild())
+      GetComposer().Compile();
+    GetComposer().Render();
+  }
 };
 } // namespace
 

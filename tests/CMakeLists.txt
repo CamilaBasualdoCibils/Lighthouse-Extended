@@ -34,8 +34,10 @@ if(TARGET Lighthouse::OpenGLBackend OR TARGET Lighthouse::VulkanBackend)
                     COMMAND LighthouseExtendedGraphMaterialDrawTests Vulkan)
                 add_test(NAME LighthouseExtendedForwardDrawVulkan
                     COMMAND LighthouseExtendedGraphMaterialDrawTests Vulkan Forward)
-                add_test(NAME LighthouseExtendedTextureResolver
-                    COMMAND LighthouseExtendedGraphMaterialDrawTests Vulkan TextureResolver)
+                add_test(NAME LighthouseExtendedCameraBindings
+                    COMMAND LighthouseExtendedGraphMaterialDrawTests Vulkan CameraBindings)
+                add_test(NAME LighthouseExtendedProviderUploads
+                    COMMAND LighthouseExtendedGraphMaterialDrawTests Vulkan ProviderUploads)
             else()
                 add_test(NAME LighthouseExtendedRejectsNonBindlessOpenGL
                     COMMAND LighthouseExtendedGraphMaterialDrawTests OpenGL RejectExtended)

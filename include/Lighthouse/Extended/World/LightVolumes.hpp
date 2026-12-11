@@ -76,6 +76,8 @@ inline std::array<Lighthouse::Mesh3D, 3> MakeLightVolumes()
     triangle(cone, 0, a, b, {0, 0, -0.5f});
     triangle(cone, 1, a, b, {0, 0, -0.5f});
   }
+  for (auto& mesh : meshes)
+    mesh.ComputeBounds();
   return meshes;
 }
 } // namespace Lighthouse::Detail

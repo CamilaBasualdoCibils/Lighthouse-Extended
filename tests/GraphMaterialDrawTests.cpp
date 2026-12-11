@@ -1,10 +1,13 @@
+#include <Lighthouse/Engine/Rendering/XRView.hpp>
+#include <Lighthouse/Engine/Window/WindowManager.hpp>
 #include <Lighthouse/Engine/Rendering/RenderGraphComposer.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Forward/ForwardRenderFeature.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Unlit/UnlitRenderFeature.hpp>
 #include <Lighthouse/Extended/Rendering/Materials/Serialization/MaterialYaml.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Wireframe/WireframeRenderFeature.hpp>
 #include <Lighthouse/Extended/Rendering/Renderer.hpp>
-#include <Lighthouse/Extended/Rendering/Resources/ResourceResolver.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Scene/BasicSceneProvider.hpp>
+#include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
 #include <Lighthouse/Extended/Rendering/Resources/BindlessResourceTable.hpp>
 #include <Lighthouse/Extended/Rendering/Shaders/SlangCompiler.hpp>
 #include <Lighthouse/Extended/Resources/Resource.hpp>
@@ -136,12 +139,171 @@ void BindlessSmoke(uint3 tid : SV_DispatchThreadID)
   device.DestroyImage(image);
 }
 
-void RunTextureResolver(std::unique_ptr<IRenderDevice> device)
+Entity TestCamera(Scene& scene)
+{
+  auto camera = scene.CreateEntity("Test camera");
+  camera.Add<Transform>().SetPos({0, 0, 2});
+  camera.Add<CameraComponent>().projection = CameraAsset::Orthographic{
+      .xmag = 1, .ymag = 1, .zfar = 10, .znear = 0.1f};
+  return camera;
+}
+
+class TestXRSession final : public IXRSession
+{
+public:
+  TestXRSession()
+  {
+    for (std::size_t i = 0; i < views.size(); ++i)
+    {
+      targets[i] = {64 + static_cast<std::uint32_t>(i), 48, ImageFormat::RGBA8};
+      auto& projection = views[i].projection;
+      projection.pose.position = {float(i) * 0.025f, 0, 0};
+      projection.pose.orientation = glm::angleAxis(float(i) * 0.1f, Vec3(0, 1, 0));
+      projection.angleLeft = -0.7f;
+      projection.angleRight = 0.8f;
+      projection.angleUp = 0.9f;
+      projection.angleDown = -0.6f;
+    }
+  }
+
+  ~TestXRSession() override
+  {
+    if (!device)
+      return;
+    for (const auto& view : views)
+    {
+      if (view.image.view)
+        device->DestroyImageView(view.image.view);
+      if (view.image.image)
+        device->DestroyImage(view.image.image);
+    }
+  }
+
+  void CreateImages(IRenderDevice& renderDevice)
+  {
+    device = &renderDevice;
+    for (std::size_t i = 0; i < targets.size(); ++i)
+    {
+      const auto& target = targets[i];
+      auto& acquired = views[i].image;
+      acquired.image = device->CreateImage({
+          .width = target.width, .height = target.height, .format = target.format,
+          .usage = ImageUsage::ColorAttachment | ImageUsage::TransferDestination});
+      acquired.view = device->CreateImageView({.image = acquired.image, .format = target.format});
+    }
+  }
+
+  std::span<const XRProjectionTarget> Targets() const noexcept override { return targets; }
+  std::span<const XRProjectionView> Views() const noexcept override
+  {
+    return active ? std::span<const XRProjectionView>(views) : std::span<const XRProjectionView>{};
+  }
+  XRSessionState State() const noexcept override { return XRSessionState::Focused; }
+  bool IsRunning() const noexcept override { return true; }
+  std::chrono::nanoseconds PredictedDisplayPeriod() const noexcept override { return {}; }
+  void BeginFrame() override
+  {
+    active = tracking;
+    if (active)
+      for (auto& view : views)
+        view.image.layout = device->GetImageLayout(view.image.image);
+  }
+  void EndFrame(bool) override { active = false; }
+
+  std::array<XRProjectionTarget, 3> targets;
+  std::array<XRProjectionView, 3> views;
+  bool tracking{true};
+  bool active{};
+
+private:
+  IRenderDevice* device{};
+};
+
+class CameraProbeProvider final : public BasicSceneProvider
+{
+public:
+  using BasicSceneProvider::BasicSceneProvider;
+  std::size_t CameraCount() const { return ActiveCameraViews().size(); }
+};
+
+void RunCameraBindings(std::unique_ptr<IRenderDevice> device, bool useWindow)
+{
+  auto windows = useWindow ? std::make_unique<WindowManager>() : nullptr;
+  RenderGraphComposer composer(std::move(device), windows.get());
+  auto session = std::make_unique<TestXRSession>();
+  session->CreateImages(*composer.GetRenderDevice());
+  auto* xr = session.get();
+  const auto output = composer.CreateView<XRView>(std::move(session));
+  Scene scene("Camera bindings");
+  auto camera = TestCamera(scene);
+  auto second = TestCamera(scene);
+  TestCamera(scene); // An unbound camera stays in the scene.
+  camera.Get<CameraComponent>().projection = CameraAsset::Perspective{
+      .yfov = glm::radians(60.0f), .zfar = 100, .znear = .2f};
+
+  auto provider = std::make_shared<CameraProbeProvider>(scene);
+  auto& renderer = *composer.GetTechnique(composer.AddTechnique<Renderer>());
+  renderer.SetSceneProvider(provider);
+  auto& xrRoute = renderer.BindCamera(camera, output);
+  xrRoute.SetRenderFeature<UnlitRenderFeature>();
+  auto& mirror = useWindow
+      ? renderer.BindCamera(camera, composer.CreateWindowView({
+            .title = "Lighthouse camera test", .width = 128, .height = 64, .visible = false}))
+      : renderer.CreateGraphOutputView();
+  auto& secondRoute = renderer.CreateGraphOutputView();
+  if (useWindow)
+    mirror.SetRenderFeature<UnlitRenderFeature>();
+  else
+    renderer.BindCamera(camera, UVec2(128, 64), mirror);
+  renderer.BindCamera(second, UVec2(64), secondRoute);
+  composer.Compile();
+
+  const Vec3 origin(1, 2, 3);
+  const auto orientation = glm::angleAxis(0.2f, Vec3(0, 1, 0));
+  camera.Get<Transform>().SetPos(origin);
+  camera.Get<Transform>().SetRot(orientation);
+  composer.Render();
+  Check(composer.GetView<XRView>(output)->LastFrameSubmitted(), "XR did not submit every rendered view");
+  const auto tracked = xrRoute.CameraViews();
+  const auto flat = mirror.CameraViews();
+  const auto world = glm::translate(Mat4(1), origin) * glm::mat4_cast(orientation);
+  Check(provider->CameraCount() == 3 && camera.Get<CameraComponent>().EffectiveViews().size() == 2,
+        "Provider did not discover all active bindings");
+  Check(tracked->active && tracked->views.size() == 3 && flat->active && flat->views.size() == 1,
+        "XR binding did not preserve the three-view layout alongside the flat output");
+  for (std::size_t i = 0; i < xr->views.size(); ++i)
+  {
+    const auto& eye = xr->views[i].projection;
+    const auto& view = tracked->views[i];
+    const auto expected = eye.GetViewMatrix() * glm::inverse(world);
+    for (int column = 0; column < 4; ++column)
+      Check(glm::length(view.view[column] - expected[column]) < .00001f, "Incorrect XR eye view matrix");
+    Check(view.projection == eye.GetProjectionMatrix(.2f, 100) &&
+          glm::length(view.cameraPosition - Vec3(world * Vec4(eye.pose.position, 1))) < .00001f,
+          "XR view did not apply the camera tracking origin or asymmetric projection");
+  }
+  Check(flat->views.front().cameraPosition == origin &&
+        flat->views.front().projection[1][1] == 2 * flat->views.front().projection[0][0],
+        "Flat view did not update camera motion and output aspect");
+  xr->tracking = false;
+  composer.Render();
+  Check(!composer.GetView<XRView>(output)->LastFrameSubmitted() &&
+        !tracked->active && flat->active && provider->CameraCount() == 2,
+        "Temporarily unavailable XR tracking affected another output");
+  Check(renderer.UnbindCamera(camera, output), "XR binding was not removed");
+  composer.Render();
+  Check(camera.Get<CameraComponent>().EffectiveViews().size() == 1 &&
+        flat->active && secondRoute.CameraViews()->active,
+        "Unbinding invalidated an unrelated camera output");
+}
+
+void RunProviderUploads(std::unique_ptr<IRenderDevice> device)
 {
   RenderGraphComposer composer(std::move(device));
   auto& gpu = *composer.GetRenderDevice();
-  auto resolver = ResourceResolver::Acquire(gpu);
-  Check(ResourceResolver::Acquire(gpu) == resolver, "Render device has multiple resource resolvers");
+  auto resolver = std::make_shared<BasicSceneProvider>(Scene{"Upload test"});
+  composer.AddLambdaTechnique([&](TechniqueBuildContext& context) { resolver->BuildGraph(context); });
+  composer.Compile();
   const auto path = std::filesystem::path(LIGHTHOUSE_FILE_TEXTURE_FIXTURE);
   const auto texture = TextureResource::FromFile(path);
   auto first = resolver->Resolve(texture);
@@ -149,12 +311,6 @@ void RunTextureResolver(std::unique_ptr<IRenderDevice> device)
   auto failed = resolver->Resolve(TextureResource::FromFile(path.string() + ".missing"));
   Check(first.wait_for(std::chrono::seconds(0)) == std::future_status::timeout,
         "Texture completed before an upload could be submitted");
-  composer.AddLambdaTechnique([&](TechniqueBuildContext& context)
-  {
-    const auto upload = resolver->BuildUploadGraph(context.graph);
-    Check(resolver->BuildUploadGraph(context.graph) == upload, "Resolver registered duplicate graph uploads");
-  });
-  composer.Compile();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   do
   {
@@ -311,43 +467,14 @@ void Evaluate()
                        {{0, 1, 0}, {0, 0, 1}, {0, 1}}};
   const auto model = ModelResource::FromData(std::move(triangle));
   auto solid = resolver->Resolve(model);
-  auto wire = resolver->Resolve(model, true);
   auto duplicate = resolver->Resolve(model);
-  pump(wire);
+  pump(solid);
   const auto& base = solid.get();
-  const auto& edges = wire.get();
-  Check(base.vertices && base.indices && !base.wireIndices && base.vertexCount == 3 && base.indexCount == 3 &&
-        duplicate.get().indices == base.indices && edges.vertices == base.vertices &&
-        edges.indices == base.indices && edges.wireIndices && edges.wireIndexCount == 6,
-        "Geometry resolution duplicated shared mesh buffers or did not generate edges");
-  Check(resolver->GetStatistics().meshUploads == 2, "Expected one mesh upload and one supplemental edge upload");
-
-  const auto edgeBuffer = gpu.CreateBuffer({.size = 6 * sizeof(std::uint32_t), .usage = BufferUsage::TransferDst,
-      .memory = {.requiredAccess = MemoryAccess::CPURead | MemoryAccess::GPUWrite}});
-  const auto edgeBytes = 6 * sizeof(std::uint32_t);
-  commands = gpu.CreateCommandList(0);
-  commands->Begin();
-  const BufferMemoryBarrier edgeTransfer{.buffer = edges.wireIndices, .size = edgeBytes,
-      .srcStageMask = PipelineStage::Transfer, .srcAccessMask = PipelineAccess::TransferWrite,
-      .dstStageMask = PipelineStage::Transfer, .dstAccessMask = PipelineAccess::TransferRead};
-  commands->PipelineBarrier({.bufferBarriers = std::span(&edgeTransfer, 1)});
-  commands->CopyBuffer(edges.wireIndices, edgeBuffer, 0, 0, edgeBytes);
-  const MemoryBarrier copyRead{.srcStageMask = PipelineStage::Transfer,
-      .srcAccessMask = PipelineAccess::TransferWrite,
-      .dstStageMask = PipelineStage::Host, .dstAccessMask = PipelineAccess::HostRead};
-  commands->PipelineBarrier({.memoryBarriers = std::span(&copyRead, 1)});
-  commands->End();
-  const auto edgeFence = gpu.CreateFence();
-  gpu.GetQueue(0)->Submit(*commands, edgeFence);
-  Check(gpu.WaitForFence(edgeFence), "Edge readback did not finish");
-  gpu.DestroyFence(edgeFence);
-  gpu.InvalidateMappedMemoryRange(edgeBuffer, 0, edgeBytes);
-  const auto edgeData = gpu.MapMemory(edgeBuffer);
-  std::array<std::uint32_t, 6> indices{};
-  std::memcpy(indices.data(), edgeData.data(), edgeBytes);
-  gpu.UnmapMemory(edgeBuffer);
-  gpu.DestroyBuffer(edgeBuffer);
-  Check(indices == std::array<std::uint32_t, 6>{0, 1, 1, 2, 2, 0}, "Unexpected wireframe edge data");
+  Check(base.vertices && base.indices && base.vertexCount == 3 && base.indexCount == 3 &&
+        duplicate.get().indices == base.indices, "Geometry resolution duplicated shared mesh buffers");
+  Check(base.bounds.valid && base.bounds.min == Vec3(0) && base.bounds.max == Vec3(1, 1, 0),
+        "Mesh upload lost the local bounds");
+  Check(resolver->GetStatistics().meshUploads == 1, "Expected one shared mesh upload");
 }
 
 void Run(std::unique_ptr<IRenderDevice> device)
@@ -422,24 +549,27 @@ void Run(std::unique_ptr<IRenderDevice> device)
 
   RenderGraphComposer composer(std::move(device));
   auto& gpu = *composer.GetRenderDevice();
-  auto provider = std::make_shared<SceneProvider>(gpu);
-  provider->AddProvider<SceneMeshView>(true);
-  provider->AddProvider<SceneLightView>();
-  provider->SetScene(std::move(scene));
+  auto camera = TestCamera(scene);
+  auto provider = std::make_shared<BasicSceneProvider>(scene, materials);
   const auto technique = composer.AddTechnique<Renderer>();
-  auto& view = composer.GetTechnique(technique)->CreateGraphOutputView();
-  const RenderViewFamily eyes{{RenderViewData{.id = 1, .resolution = {size, size}},
-                               RenderViewData{.id = 2, .resolution = {size, size}}}};
-  view.SetViewFamily(eyes);
-  view.SetRenderFeature<UnlitRenderFeature>(provider, materials);
+  auto& renderer = *composer.GetTechnique(technique);
+  renderer.SetSceneProvider(provider);
 
-  auto& wireView = composer.GetTechnique(technique)->CreateGraphOutputView();
-  wireView.SetViewFamily(RenderViewFamily{{RenderViewData{.id = 2, .resolution = {size, size}}}});
-  wireView.SetRenderFeature<WireframeRenderFeature>(provider);
+  auto& view = renderer.CreateGraphOutputView();
+  renderer.BindCamera(camera, UVec2(size), view);
+  view.SetRenderFeature<UnlitRenderFeature>();
 
-  auto& forwardView = composer.GetTechnique(technique)->CreateGraphOutputView();
-  forwardView.SetViewFamily(eyes);
-  forwardView.SetRenderFeature<ForwardRenderFeature>(provider, materials);
+  auto& secondUnlit = renderer.CreateGraphOutputView();
+  renderer.BindCamera(camera, UVec2(size), secondUnlit);
+  secondUnlit.SetRenderFeature<UnlitRenderFeature>();
+
+  auto& wireView = renderer.CreateGraphOutputView();
+  renderer.BindCamera(camera, UVec2(size), wireView);
+  wireView.SetRenderFeature<WireframeRenderFeature>();
+
+  auto& forwardView = renderer.CreateGraphOutputView();
+  renderer.BindCamera(TestCamera(scene), UVec2(size), forwardView);
+  forwardView.SetRenderFeature<ForwardRenderFeature>();
 
   ImageHandle rendered{}, wireframe{};
   composer.AddLambdaTechnique([&](TechniqueBuildContext& context)
@@ -448,11 +578,11 @@ void Run(std::unique_ptr<IRenderDevice> device)
     const auto color = view.GetResult().outputs.at(UnlitRenderFeature::ColorOutput).front().image;
     const auto edges = wireView.GetResult().outputs.at(WireframeRenderFeature::ColorOutput).front().image;
     context.graph.AddPass<Readback>("Readback Unlit material",
-        [color, edges, &view, &forwardView](RenderGraph::Builder& builder, Readback& pass)
+        [color, edges, &secondUnlit, &forwardView](RenderGraph::Builder& builder, Readback& pass)
         {
           pass.color = builder.Read(color);
           pass.edges = builder.Read(edges);
-          builder.Read(view.GetResult().outputs.at(UnlitRenderFeature::ColorOutput).at(1).image);
+          builder.Read(secondUnlit.GetResult().outputs.at(UnlitRenderFeature::ColorOutput).front().image);
           for (const auto& eye : forwardView.GetResult().outputs.at(ForwardRenderFeature::ColorOutput))
             builder.Read(eye.image);
           builder.SetSideEffect();
@@ -466,7 +596,7 @@ void Run(std::unique_ptr<IRenderDevice> device)
   });
   composer.Compile();
 
-  auto resolver = ResourceResolver::Acquire(gpu);
+  auto resolver = provider;
   const auto pixel = [&](std::uint32_t x)
   {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
@@ -488,6 +618,7 @@ void Run(std::unique_ptr<IRenderDevice> device)
   };
   Check(pixel(50) == std::array{255u, 0u, 0u, 255u}, "Expected opaque red graph material");
   const auto shared = resolver->GetStatistics();
+  Check(shared.meshUploads == 2, "Forward, Unlit and Wireframe should share the two mesh uploads");
   Check(shared.textureUploads == 3 && shared.bindlessUsage.sampledImages == 3,
         "The two features and eyes should share the color texture and both distinct fallback pixels");
   const auto textured = pixel(18);
@@ -536,24 +667,21 @@ void RunImportedStereo(std::unique_ptr<IRenderDevice> device, const std::filesys
 
   RenderGraphComposer composer(std::move(device));
   auto& gpu = *composer.GetRenderDevice();
-  auto provider = std::make_shared<SceneProvider>(gpu);
-  provider->AddProvider<SceneMeshView>();
-  provider->AddProvider<SceneLightView>();
-  provider->SetScene(std::move(scene));
+  auto camera = TestCamera(scene);
+  auto provider = std::make_shared<BasicSceneProvider>(scene);
   const auto rendererHandle = composer.AddTechnique<Renderer>();
   auto& renderer = *composer.GetTechnique(rendererHandle);
-  const auto family = RenderViewFamily{{
-      {.id = 1, .resolution = {32, 32}}, {.id = 2, .resolution = {32, 32}}}};
+  renderer.SetSceneProvider(provider);
   auto& unlit = renderer.CreateGraphOutputView();
-  unlit.SetViewFamily(family);
-  unlit.SetRenderFeature<UnlitRenderFeature>(provider);
+  renderer.BindCamera(camera, UVec2(32), unlit);
+  unlit.SetRenderFeature<UnlitRenderFeature>();
   auto& forward = renderer.CreateGraphOutputView();
-  forward.SetViewFamily(family);
-  forward.SetRenderFeature<ForwardRenderFeature>(provider);
+  renderer.BindCamera(TestCamera(scene), UVec2(32), forward);
+  forward.SetRenderFeature<ForwardRenderFeature>();
   std::uint32_t outputCount = 0;
   composer.AddLambdaTechnique([&](TechniqueBuildContext& context)
   {
-    context.graph.AddPass<int>("Consume both stereo outputs",
+    context.graph.AddPass<int>("Consume both camera outputs",
         [&](RenderGraph::Builder& builder, int&)
         {
           for (const auto& image : unlit.GetResult().outputs.at(UnlitRenderFeature::ColorOutput))
@@ -562,9 +690,9 @@ void RunImportedStereo(std::unique_ptr<IRenderDevice> device, const std::filesys
             builder.Read(image.image);
           builder.SetSideEffect();
         },
-        [&](int, FrameGraphPassResources&, RenderGraphExecutePassContext&) { outputCount += 4; });
+        [&](int, FrameGraphPassResources&, RenderGraphExecutePassContext&) { outputCount += 2; });
   });
-  auto resolver = ResourceResolver::Acquire(gpu);
+  auto resolver = provider;
   composer.Compile();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
   do
@@ -575,8 +703,8 @@ void RunImportedStereo(std::unique_ptr<IRenderDevice> device, const std::filesys
   const auto statistics = resolver->GetStatistics();
   Check(statistics.pending == 0 && statistics.failures == 0 && statistics.textureUploads != 0 &&
         statistics.meshUploads != 0 && statistics.bindlessUsage.sampledImages == statistics.textureUploads &&
-        outputCount >= 4 && !unlit.NeedsRebuild() && !forward.NeedsRebuild(), "Imported stereo rendering failed");
-  std::cout << drawCount << " draw primitives, " << outputCount << " stereo pass outputs, "
+        outputCount >= 2 && !unlit.NeedsRebuild() && !forward.NeedsRebuild(), "Imported multi-camera rendering failed");
+  std::cout << drawCount << " draw primitives, " << outputCount << " camera pass outputs, "
             << statistics.textureUploads << " shared texture uploads, "
             << statistics.materialUploads << " material uploads, "
             << statistics.meshUploads << " mesh uploads, "
@@ -652,15 +780,14 @@ outputs:
 
   RenderGraphComposer composer(std::move(device));
   auto& gpu = *composer.GetRenderDevice();
-  auto provider = std::make_shared<SceneProvider>(gpu);
-  provider->AddProvider<SceneMeshView>();
-  provider->SetScene(scene);
-  provider->AddProvider<SceneLightView>();
-
+  auto camera = TestCamera(scene);
+  auto provider = std::make_shared<BasicSceneProvider>(scene);
   const auto technique = composer.AddTechnique<Renderer>();
-  auto& view = composer.GetTechnique(technique)->CreateGraphOutputView();
-  view.SetViewFamily({{RenderViewData{.id = 1, .cameraPosition = {0, 0, 2}, .resolution = {size, size}}}});
-  view.SetRenderFeature<ForwardRenderFeature>(provider);
+  auto& renderer = *composer.GetTechnique(technique);
+  renderer.SetSceneProvider(provider);
+  auto& view = renderer.CreateGraphOutputView();
+  renderer.BindCamera(camera, UVec2(size), view);
+  view.SetRenderFeature<ForwardRenderFeature>();
   ImageHandle rendered{};
   composer.AddLambdaTechnique([&](TechniqueBuildContext& context)
   {
@@ -676,7 +803,7 @@ outputs:
           rendered = resources.get<RenderGraphImage>(image).handle;
         });
   });
-  auto resolver = ResourceResolver::Acquire(gpu);
+  auto resolver = provider;
   const auto renderFrame = [&]
   {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -741,7 +868,6 @@ outputs:
         "A grazing normal map should reduce direct lighting without a rebuild");
 
   scene.Registry().get<Light>(light.ID()).enabled = false;
-  provider->SetScene(scene);
   const auto dark = render();
   Check(channel(dark, 13, 0) == 0 && channel(dark, 32, 1) == 0 && channel(dark, 51, 2) == 0,
         "Forward materials should be dark with no enabled lights");
@@ -785,18 +911,20 @@ try
   {
     RenderGraphComposer composer(std::move(device));
     auto handle = composer.AddTechnique<Renderer>();
-    composer.GetTechnique(handle)->CreateGraphOutputView();
+    composer.GetTechnique(handle)->SetSceneProvider(std::make_shared<BasicSceneProvider>(Scene{"Unsupported device"}));
     bool rejected = false;
     try { composer.Compile(); }
     catch (const std::runtime_error& error)
     {
-      rejected = std::string_view(error.what()).find("requires a Vulkan device with bindless descriptor indexing") !=
+      rejected = std::string_view(error.what()).find("requires bindless rendering") !=
           std::string_view::npos;
     }
     Check(rejected, "Expected an actionable Extended error for a device without bindless rendering");
   }
-  else if (mode == "TextureResolver")
-    RunTextureResolver(std::move(device));
+  else if (mode == "CameraBindings" || mode == "WindowCameraBindings")
+    RunCameraBindings(std::move(device), mode == "WindowCameraBindings");
+  else if (mode == "ProviderUploads")
+    RunProviderUploads(std::move(device));
   else if (mode == "ImportedStereo" && argc > 3)
     RunImportedStereo(std::move(device), argv[3]);
   else if (mode == "Forward")

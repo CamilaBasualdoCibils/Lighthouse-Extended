@@ -9,11 +9,7 @@ class UnlitRenderFeature final : public IRenderFeature
 {
 public:
   static constexpr std::uint32_t ColorOutput = 0;
-  explicit UnlitRenderFeature(std::shared_ptr<SceneProvider> provider,
-      std::shared_ptr<const Extended::Materials::MaterialSystem> materials = {});
   RenderFeatureResult BuildGraph(RenderFeatureBuildContext& context) override;
 
-private:
-  std::shared_ptr<const Extended::Materials::MaterialSystem> m_materials;
 };
 } // namespace Lighthouse

@@ -46,7 +46,7 @@ public:
                                          std::optional<TextureLoadOptions> textureOptions = {},
                                          std::optional<TextureColorSpace> colorSpace = {});
 
-  // CPU pixel decoding. Use ResourceResolver for GPU residency.
+  // CPU pixel decoding. Use BasicSceneProvider for GPU residency.
   ImageData Decode() const;
   SamplerDesc GetSampler() const
   {

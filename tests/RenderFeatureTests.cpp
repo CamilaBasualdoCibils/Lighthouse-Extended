@@ -1,18 +1,25 @@
-#include <Lighthouse/Extended/Rendering/RenderViewFamily.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Scene/BasicSceneProvider.hpp>
+#include <Lighthouse/Extended/Rendering/Renderer.hpp>
+#include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
 #include <gtest/gtest.h>
 
 using namespace Lighthouse;
 
-TEST(RenderFeatures, InvalidViewFamiliesAreRejected)
+TEST(RenderFeatures, RejectsInvalidCameraBindings)
 {
-  const RenderViewData view{.id = 1, .resolution = {64, 64}};
-  const RenderViewFamily duplicate{{view, view}};
-  EXPECT_THROW(duplicate.Validate(), std::invalid_argument);
+  Scene scene("Camera scene");
+  Scene foreign("Other scene");
+  Renderer renderer;
+  renderer.SetSceneProvider(std::make_shared<BasicSceneProvider>(scene));
+  auto& route = renderer.CreateGraphOutputView();
+  auto entity = scene.CreateEntity("Camera");
+  EXPECT_THROW(renderer.BindCamera(entity, UVec2(64), route), std::invalid_argument);
+  entity.Add<CameraComponent>();
+  EXPECT_THROW(renderer.BindCamera(entity, UVec2(0, 64), route), std::invalid_argument);
+  EXPECT_NO_THROW(renderer.BindCamera(entity, UVec2(64), route));
 
-  auto invalid = RenderViewFamily{{view}};
-  invalid.views.front().id = 0;
-  EXPECT_THROW(invalid.Validate(), std::invalid_argument);
-  invalid.views.front() = view;
-  invalid.views.front().resolution.x = 0;
-  EXPECT_THROW(invalid.Validate(), std::invalid_argument);
+  auto outsider = foreign.CreateEntity("Camera");
+  outsider.Add<CameraComponent>();
+  EXPECT_THROW(renderer.BindCamera(outsider, UVec2(64), route), std::invalid_argument);
+  EXPECT_TRUE(renderer.RemoveView(route));
 }

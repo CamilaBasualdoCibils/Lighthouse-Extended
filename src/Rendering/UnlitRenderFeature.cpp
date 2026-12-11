@@ -2,7 +2,7 @@
 
 #include <Lighthouse/Extended/EmbeddedResources.hpp>
 #include <Lighthouse/Extended/Rendering/Resources/BindlessResourceTable.hpp>
-#include <Lighthouse/Extended/Rendering/Resources/ResourceResolver.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Scene/BasicSceneProvider.hpp>
 #include <Lighthouse/Extended/Rendering/Shaders/SlangCompiler.hpp>
 
 #include <algorithm>
@@ -16,30 +16,6 @@ namespace
 namespace Graph = Extended::Materials;
 constexpr auto colorFormat = ImageFormat::RGBA8Srgb;
 constexpr auto depthFormat = ImageFormat::Depth32;
-
-MaterialAsset LegacyAsset(const MaterialHandle& material)
-{
-  if (material)
-  {
-    const auto source = material.GetSource();
-    if (const auto* gltf = std::get_if<GLTFMaterial>(&source))
-      return gltf->asset->materials.at(gltf->material);
-    if (const auto* owned = std::get_if<OwnedMaterial>(&source))
-      return owned->data;
-  }
-  return {};
-}
-
-TextureHandle BaseColorTexture(const MaterialHandle& material)
-{
-  if (material)
-  {
-    const auto& bindings = material.GetTextures();
-    if (const auto entry = bindings.find("baseColor"); entry != bindings.end())
-      return entry->second;
-  }
-  return {};
-}
 
 struct Pipeline
 {
@@ -60,8 +36,8 @@ struct Pipeline
 class UnlitDraw
 {
 public:
-  UnlitDraw(IRenderDevice& device, std::shared_ptr<ResourceResolver> resolver)
-      : m_device(device), m_resolver(std::move(resolver)) {}
+  UnlitDraw(IRenderDevice& device, std::shared_ptr<BasicSceneProvider> resolver)
+      : m_device(device), m_provider(std::move(resolver)) {}
   ~UnlitDraw()
   {
     for (auto& camera : m_cameras)
@@ -94,17 +70,14 @@ public:
     for (const auto& page : pages)
       for (const auto& draw : page.draws)
       {
+        if (draw.unlitPreparationError)
+          std::rethrow_exception(draw.unlitPreparationError);
         auto& object = m_objects.emplace_back();
-        object.material = draw.material;
-        object.source = draw.material;
-        object.material = materials.GetUnlitMaterialInstance(draw.material);
-        if (!object.material.GetGraphInstance())
-          object.material = LegacyMaterial(materials, object.source);
-        object.instance = object.material.GetGraphInstance();
+        object.instance = draw.unlitMaterial.GetGraphInstance();
         if (!m_vertex)
           m_vertex = m_device.CreateShaderModule(Extended::CompileSlang(shader, ShaderStage::Vertex, "SceneVS"));
         object.pipeline = &GetPipeline(materials, object.instance->GetMaterial(), shader.source);
-        RequestMaterial(object);
+        object.future = draw.preparedUnlitMaterial;
       }
     if (!m_vertex)
       return;
@@ -126,8 +99,7 @@ public:
   }
 
   void Draw(IRenderCommandList& commands, FrameGraphPassResources& resources,
-            std::span<const MeshPage> pages, std::size_t view, const Mat4& matrix,
-            const Graph::MaterialSystem& materials)
+            std::span<const MeshPage> pages, std::size_t view, const Mat4& matrix)
   {
     if (m_cameras.empty())
       return;
@@ -150,23 +122,16 @@ public:
         auto& object = m_objects[objectIndex];
         if (!object.pipeline)
           continue;
-        if (object.revision != object.source.GetRevision())
-        {
-          if (!object.source.GetGraphInstance())
-            object.material = LegacyMaterial(materials, object.source);
-          RequestMaterial(object);
-        }
-        if (object.failed || object.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        if (!object.future || object.future->wait_for(std::chrono::seconds(0)) != std::future_status::ready)
           continue;
         try
         {
-          const auto& resolved = object.future.get();
+          const auto& resolved = object.future->get();
           materialBuffer = resolved.buffer;
           offsets[i] = static_cast<std::uint32_t>(resolved.offset / Graph::MaterialGpuLayout::slotBytes);
         }
         catch (const std::exception&)
         {
-          object.failed = true;
         }
       }
       if (!materialBuffer)
@@ -194,14 +159,14 @@ public:
           boundVertices = {};
           boundIndices = {};
           commands.BindDescriptorSet(0, binding.set);
-          commands.BindDescriptorSet(1, m_resolver->GetTable().GetNativeTable().GetSet());
+          commands.BindDescriptorSet(1, m_provider->GetTable().GetNativeTable().GetSet());
         }
         const auto& draw = page.draws[i];
         const auto* mesh = MeshPage::Draw::TryGet(draw.geometry);
-        if (draw.geometry.valid() && !mesh)
+        if (!mesh)
           continue;
-        const auto vertexBuffer = mesh ? mesh->vertices : buffer(page.vertices);
-        const auto indexBuffer = mesh ? mesh->indices : buffer(page.indices);
+        const auto vertexBuffer = mesh->vertices;
+        const auto indexBuffer = mesh->indices;
         if (boundVertices != vertexBuffer)
         {
           commands.BindVertexBuffer(vertexBuffer, sizeof(MeshPage::Vertex));
@@ -213,7 +178,7 @@ public:
           boundIndices = indexBuffer;
         }
         commands.SetDrawIndex(i);
-        commands.DrawIndexedRange(mesh ? mesh->indexCount : draw.indexCount, mesh ? 0 : draw.firstIndex, 0);
+        commands.DrawIndexedRange(mesh->indexCount, 0, 0);
       }
     }
   }
@@ -233,27 +198,7 @@ private:
     m_device.UnmapMemory(buffer);
   }
 
-  MaterialHandle LegacyMaterial(const Graph::MaterialSystem& materials, const MaterialHandle& source)
-  {
-    const auto id = source.GetID();
-    const auto revision = source.GetRevision();
-    if (const auto existing = m_legacy.find(id);
-        existing != m_legacy.end() && existing->second.first == revision)
-      return existing->second.second;
 
-    const auto legacy = LegacyAsset(source);
-    const auto factor = legacy.baseColorFactor;
-    auto material = materials.CreateMaterialInstance(
-        "lighthouse.unlit.standard", {{"Color", Vec3(factor)}, {"Opacity", factor.a}});
-    if (const auto texture = BaseColorTexture(source))
-    {
-      auto coordinates = source.GetTextureCoordinates("baseColor");
-      if (!coordinates && legacy.baseColorTexture)
-        coordinates = MaterialTextureCoordinates{.channel = legacy.baseColorTexture->texCoord};
-      material.SetTexture("baseColor", texture, coordinates);
-    }
-    return m_legacy.insert_or_assign(id, std::pair(revision, std::move(material))).first->second.second;
-  }
 
   const Pipeline& GetPipeline(const Graph::MaterialSystem& materials,
                              const std::shared_ptr<const Graph::Material>& graph, std::string_view shader)
@@ -288,7 +233,7 @@ struct UnlitMaterialResources : IMaterialGpuResources
     pipeline->fragment = m_device.CreateShaderModule(Extended::CompileSlang(
         {"unlit_material", std::move(source)}, ShaderStage::Fragment, "GraphPS", module.dependencies));
     pipeline->layout = m_device.CreatePipelineLayout(
-        {.sets = {m_setLayout, m_resolver->GetTable().GetNativeTable().GetLayout()}, .drawIndex = true});
+        {.sets = {m_setLayout, m_provider->GetTable().GetNativeTable().GetLayout()}, .drawIndex = true});
     pipeline->handle = m_device.CreatePipeline({.vertexShader = m_vertex, .fragmentShader = pipeline->fragment,
         .vertexLayout = {.bindings = {{.stride = sizeof(MeshPage::Vertex)}}, .attributes = {
             {.location = 0, .format = VertexFormat::Float3, .offset = offsetof(MeshPage::Vertex, position)},
@@ -303,20 +248,11 @@ struct UnlitMaterialResources : IMaterialGpuResources
 
   struct Object
   {
-    MaterialHandle source, material;
     std::shared_ptr<const Graph::MaterialInstance> instance;
     const Pipeline* pipeline{};
-    std::shared_future<ResolvedMaterial> future;
-    std::uint64_t revision{};
-    bool failed{};
+    std::shared_ptr<std::shared_future<ResolvedMaterial>> future;
   };
 
-  void RequestMaterial(Object& object)
-  {
-    object.future = m_resolver->Resolve(object.material);
-    object.revision = object.source.GetRevision();
-    object.failed = false;
-  }
 
   struct Binding
   {
@@ -330,41 +266,30 @@ struct UnlitMaterialResources : IMaterialGpuResources
   };
 
   IRenderDevice& m_device;
-  std::shared_ptr<ResourceResolver> m_resolver;
+  std::shared_ptr<BasicSceneProvider> m_provider;
   DescriptorSetLayoutHandle m_setLayout{};
   ShaderModuleHandle m_vertex{};
-  std::map<std::uint64_t, std::pair<std::uint64_t, MaterialHandle>> m_legacy;
   std::vector<Object> m_objects;
   std::vector<Camera> m_cameras;
   std::map<std::shared_ptr<const Graph::Material>, std::unique_ptr<Pipeline>, std::owner_less<void>> m_pipelines;
 };
 } // namespace
 
-UnlitRenderFeature::UnlitRenderFeature(std::shared_ptr<SceneProvider> provider,
-    std::shared_ptr<const Graph::MaterialSystem> materials)
-    : IRenderFeature(std::move(provider)), m_materials(std::move(materials))
-{
-  if (!m_materials)
-  {
-    auto builtins = std::make_shared<Graph::MaterialSystem>();
-    builtins->RegisterBuiltins();
-    m_materials = std::move(builtins);
-  }
-}
 
 RenderFeatureResult UnlitRenderFeature::BuildGraph(RenderFeatureBuildContext& context)
 {
   RenderFeatureResult result;
   auto& colors = result.outputs[ColorOutput];
-  auto pages = GetSceneProvider().BuildGraph({context.graph});
-  std::erase_if(pages, [](const MeshPage& page) { return page.draws.empty(); });
-  auto resolver = ResourceResolver::Acquire(context.device);
-  const auto uploads = resolver->BuildUploadGraph(context.graph);
-  auto draw = std::make_shared<UnlitDraw>(context.device, std::move(resolver));
-  draw->Initialize(*m_materials, pages, context.family.views.size());
-  for (std::size_t i = 0; i < context.family.views.size(); ++i)
+  auto provider = std::dynamic_pointer_cast<BasicSceneProvider>(context.provider);
+  if (!provider)
+    throw std::invalid_argument("This render feature requires BasicSceneProvider");
+  const auto& pages = provider->Meshes();
+  const auto uploads = provider->Uploads();
+  auto draw = std::make_shared<UnlitDraw>(context.device, provider);
+  draw->Initialize(provider->Materials(), pages, context.frame->views.size());
+  for (std::size_t i = 0; i < context.frame->views.size(); ++i)
   {
-    const auto& view = context.family.views[i];
+    const auto& view = context.frame->views[i];
     const auto size = view.resolution;
     struct Pass
     {
@@ -378,12 +303,6 @@ RenderFeatureResult UnlitRenderFeature::BuildGraph(RenderFeatureBuildContext& co
           data.pages = pages;
           for (auto& page : data.pages)
           {
-            if (page.geometryUploads != kInvalidGraphResource)
-              builder.Read(page.geometryUploads);
-            if (page.vertices != kInvalidGraphResource)
-              page.vertices = builder.Read(page.vertices);
-            if (page.indices != kInvalidGraphResource)
-              page.indices = builder.Read(page.indices);
             page.instances = builder.Read(page.instances);
             page.transforms = builder.Read(page.transforms);
           }
@@ -393,7 +312,7 @@ RenderFeatureResult UnlitRenderFeature::BuildGraph(RenderFeatureBuildContext& co
           data.depth = builder.Write(builder.Create<RenderGraphImage>("Unlit depth",
               {size.x, size.y, depthFormat, ImageUsage::DepthAttachment}));
         },
-        [draw, materials = m_materials, frame = context.frame, size, i](const Pass& data, FrameGraphPassResources& resources,
+        [draw, frame = context.frame, size, i](const Pass& data, FrameGraphPassResources& resources,
                                                RenderGraphExecutePassContext& execute)
         {
           auto& commands = *execute.commandList;
@@ -403,7 +322,7 @@ RenderFeatureResult UnlitRenderFeature::BuildGraph(RenderFeatureBuildContext& co
               .clearColor = true, .clearColorValue = {0.025f, 0.025f, 0.025f}, .clearDepth = true,
               .width = size.x, .height = size.y});
           if (frame->active)
-            draw->Draw(commands, resources, data.pages, i, frame->views[i].ViewProjection(), *materials);
+            draw->Draw(commands, resources, data.pages, i, frame->views[i].ViewProjection());
           commands.EndRendering();
         });
     colors.push_back({.view = view.id, .image = pass.color, .viewport = {0, 0, size.x, size.y},

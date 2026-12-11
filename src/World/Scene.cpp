@@ -1,6 +1,6 @@
 #include <Lighthouse/Extended/World/Scene.hpp>
 #include <Lighthouse/Extended/Resources/Resource.hpp>
-#include <Lighthouse/Extended/World/Entity/Camera.hpp>
+#include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
 #include <Lighthouse/Extended/World/Entity/Light.hpp>
 #include <Lighthouse/Extended/World/Entity/MeshRender.hpp>
 
@@ -58,7 +58,7 @@ SceneImportResult Scene::Import(const Scene& source, const SceneImportOptions& o
     RegisterSceneImportComponent<EntityName>();
     RegisterSceneImportComponent<Transform>();
     RegisterSceneImportComponent<MeshRender>();
-    RegisterSceneImportComponent<Camera>();
+    RegisterSceneImportComponent<CameraComponent>();
     RegisterSceneImportComponent<Light>();
 
     const auto& sourceEntities = *sourceRegistry.storage<EntityID>();
@@ -198,4 +198,26 @@ const std::string& Scene::Name() const {
     return m_name;
 }
 
+}
+
+Lighthouse::Mat4 Lighthouse::SceneWorldMatrix(const entt::registry& registry, EntityID entity)
+{
+  const auto* local = registry.valid(entity) ? registry.try_get<Transform>(entity) : nullptr;
+  if (!local || !local->HasParent())
+    return local ? local->GetMatrix() : Mat4(1.0f);
+
+  Mat4 world(1.0f);
+  std::vector<EntityID> visited;
+  for (auto current = entity; registry.valid(current);)
+  {
+    const auto* transform = registry.try_get<Transform>(current);
+    if (!transform)
+      break;
+    if (std::ranges::find(visited, current) != visited.end())
+      throw std::logic_error("Cycle in scene transform hierarchy");
+    visited.push_back(current);
+    world = transform->GetMatrix() * world;
+    current = transform->GetParent().value_or(entt::null);
+  }
+  return world;
 }

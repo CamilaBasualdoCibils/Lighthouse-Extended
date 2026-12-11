@@ -1,7 +1,12 @@
-#include <Lighthouse/Extended/Rendering/Resources/ResourceResolver.hpp>
+#include <Lighthouse/Engine/Assets/GLTFAccessorReader.hpp>
+#include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
+#include <Lighthouse/Extended/World/Entity/MeshRender.hpp>
+#include <Lighthouse/Extended/World/Entity/Light.hpp>
+#include <Lighthouse/Extended/World/Entity/Transform.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Scene/BasicSceneProvider.hpp>
 #include <Lighthouse/Extended/Rendering/Resources/BindlessResourceTable.hpp>
 #include <Lighthouse/Extended/Rendering/Materials/Compiler/MaterialModule.hpp>
-#include "GpuMaterialStorage.hpp"
+#include "Resources/GpuMaterialStorage.hpp"
 #include <spdlog/spdlog.h>
 
 #include <array>
@@ -10,7 +15,6 @@
 
 #include <condition_variable>
 #include <deque>
-#include <fstream>
 #include <limits>
 #include <numeric>
 #include <thread>
@@ -18,66 +22,78 @@
 
 namespace Lighthouse
 {
-namespace
+struct MeshPageStorage
 {
-class Accessor
-{
-public:
-  Accessor(const GLTFAsset& asset, std::uint32_t index, std::size_t elementSize)
-      : description(asset.accesors.at(index))
+  explicit MeshPageStorage(IRenderDevice& renderDevice) : device(renderDevice) {}
+  ~MeshPageStorage()
   {
-    const auto& view = asset.bufferViews.at(description.bufferView).views.at(0);
-    const auto& buffer = asset.buffers.at(view.buffer).data;
-    if (const auto* raw = std::get_if<BufferAsset::RawData>(&buffer))
-    {
-      if (view.offset > raw->data.size() || view.size > raw->data.size() - view.offset)
-        throw std::runtime_error("Invalid glTF mesh buffer view");
-      bytes = std::span(raw->data).subspan(view.offset, view.size);
-    }
-    else
-    {
-      const auto& file = std::get<BufferAsset::FileRef>(buffer);
-      if (view.offset > file.size || view.size > file.size - view.offset ||
-          view.offset > std::numeric_limits<std::streamoff>::max() ||
-          view.size > std::numeric_limits<std::streamsize>::max())
-        throw std::runtime_error("Invalid glTF mesh file view");
-      owned.resize(view.size);
-      std::ifstream stream(file.path, std::ios::binary);
-      if (!stream.seekg(static_cast<std::streamoff>(view.offset)) ||
-          !stream.read(reinterpret_cast<char*>(owned.data()), static_cast<std::streamsize>(owned.size())))
-        throw std::runtime_error("Cannot read glTF mesh buffer: " + file.path.string());
-      bytes = owned;
-    }
-
-    stride = view.byteStride.value_or(elementSize);
-    if (description.byteOffset < 0 || stride < elementSize)
-      throw std::runtime_error("Invalid glTF mesh accessor");
-    const auto offset = static_cast<std::size_t>(description.byteOffset);
-    if (offset > view.size || (description.count &&
-        (elementSize > view.size - offset ||
-         description.count - 1 > (view.size - offset - elementSize) / stride)))
-      throw std::runtime_error("glTF mesh accessor exceeds its buffer view");
-    bytes = bytes.subspan(offset);
+    for (const auto& buffer : buffers)
+      if (buffer.handle)
+        device.DestroyBuffer(buffer.handle);
   }
 
-  template<class T> T Read(std::size_t index) const
+  struct Allocation
   {
-    T result;
-    std::memcpy(&result, bytes.data() + index * stride, sizeof(T));
-    return result;
+    BufferHandle handle;
+    ImportedRenderGraphBuffer::Desc desc;
+  };
+
+  enum Slot { Instances, Transforms, Count };
+
+  void Upload(Slot slot, std::span<const std::byte> data, BufferUsage usage)
+  {
+    buffers[slot] = {device.CreateBuffer({.size = data.size(), .usage = usage,
+                                          .initialData = data,
+                                          .memory = {.requiredAccess = MemoryAccess::CPUWrite | MemoryAccess::GPURead}}),
+                     {data.size(), usage}};
   }
 
-  const AccessorAsset& description;
+  RenderGraphResource Import(RenderGraph& graph, Slot slot, const char* name) const
+  {
+    const auto& buffer = buffers[slot];
+    return graph.Import(name, buffer.desc, ImportedRenderGraphBuffer{buffer.handle});
+  }
 
-private:
-  std::vector<std::byte> owned;
-  std::span<const std::byte> bytes;
-  std::size_t stride{};
+  IRenderDevice& device;
+  std::array<Allocation, Count> buffers{};
+  mutable std::vector<MeshPage::Draw> draws;
+  std::vector<EntityID> entities;
+  mutable std::vector<std::uint64_t> materialRevisions;
+  mutable std::vector<Mat4> transforms;
 };
 
+
+namespace
+{
+
 namespace Graph = Extended::Materials;
+MaterialAsset LegacyAsset(const MaterialHandle& material)
+{
+  if (material)
+  {
+    const auto source = material.GetSource();
+    if (const auto* gltf = std::get_if<GLTFMaterial>(&source))
+      return gltf->asset->materials.at(gltf->material);
+    if (const auto* owned = std::get_if<OwnedMaterial>(&source))
+      return owned->data;
+  }
+  return {};
+}
+
+TextureHandle BaseColorTexture(const MaterialHandle& material)
+{
+  if (material)
+  {
+    const auto& bindings = material.GetTextures();
+    if (const auto entry = bindings.find("baseColor"); entry != bindings.end())
+      return entry->second;
+  }
+  return {};
+}
+
+
 using MaterialKey = std::pair<std::uint64_t, std::uint64_t>;
-using MeshKey = std::tuple<std::uint64_t, std::uint64_t, bool>;
+using MeshKey = std::pair<std::uint64_t, std::uint64_t>;
 using TextureKey = std::tuple<std::uint64_t, std::uint64_t, bool>;
 using SamplerKey = std::tuple<SamplerFilter, SamplerFilter, SamplerMipmapFilter, SamplerAddressMode,
                               SamplerAddressMode, SamplerAddressMode, bool, float>;
@@ -99,7 +115,7 @@ struct UploadDependency
 };
 }
 
-std::vector<Vec2> ResourceResolver::DecodeTexcoords(const GLTFAsset& asset, const PrimitiveAsset& primitive,
+std::vector<Vec2> BasicSceneProvider::DecodeTexcoords(const GLTFAsset& asset, const PrimitiveAsset& primitive,
                          std::uint32_t channel, std::size_t count)
 {
   std::vector<Vec2> values(count, Vec2(0));
@@ -110,7 +126,7 @@ std::vector<Vec2> ResourceResolver::DecodeTexcoords(const GLTFAsset& asset, cons
       throw std::runtime_error("Invalid glTF texture coordinates");
     const auto read = [&]<class T>(float scale)
     {
-      const Accessor coordinates(asset, uv->second, sizeof(T) * 2);
+      const GLTFAccessorReader coordinates(asset, uv->second, sizeof(T) * 2);
       for (std::size_t i = 0; i < values.size(); ++i)
       {
         const auto value = coordinates.Read<std::array<T, 2>>(i);
@@ -129,7 +145,7 @@ std::vector<Vec2> ResourceResolver::DecodeTexcoords(const GLTFAsset& asset, cons
   return values;
 }
 
-Mesh3D ResourceResolver::DecodeModel(const ModelHandle& handle, std::uint32_t texCoord)
+Mesh3D BasicSceneProvider::DecodeModel(const ModelHandle& handle, std::uint32_t texCoord)
 {
   const auto source = handle.GetSource();
   if (const auto* owned = std::get_if<OwnedModel>(&source))
@@ -143,7 +159,7 @@ Mesh3D ResourceResolver::DecodeModel(const ModelHandle& handle, std::uint32_t te
       position.componentType != AccessorComponentType::float32)
     throw std::runtime_error("Mesh resolution requires float VEC3 positions");
 
-  const Accessor positions(asset, primitive.position, sizeof(float) * 3);
+  const GLTFAccessorReader positions(asset, primitive.position, sizeof(float) * 3);
   Mesh3D mesh;
   mesh.vertices.resize(position.count);
   for (std::size_t i = 0; i < mesh.vertices.size(); ++i)
@@ -158,7 +174,7 @@ Mesh3D ResourceResolver::DecodeModel(const ModelHandle& handle, std::uint32_t te
     if (normal.type == AccessorType::Vec3 && normal.componentType == AccessorComponentType::float32 &&
         normal.count == mesh.vertices.size())
     {
-      const Accessor normals(asset, primitive.normal, sizeof(float) * 3);
+      const GLTFAccessorReader normals(asset, primitive.normal, sizeof(float) * 3);
       for (std::size_t i = 0; i < mesh.vertices.size(); ++i)
       {
         const auto value = normals.Read<std::array<float, 3>>(i);
@@ -177,7 +193,7 @@ Mesh3D ResourceResolver::DecodeModel(const ModelHandle& handle, std::uint32_t te
       throw std::runtime_error("Invalid glTF mesh index type");
     const auto read = [&]<class T>()
     {
-      const Accessor indices(asset, *primitive.indices, sizeof(T));
+      const GLTFAccessorReader indices(asset, *primitive.indices, sizeof(T));
       for (std::size_t i = 0; i < index.count; ++i)
         mesh.indices.push_back(indices.Read<T>(i));
     };
@@ -189,10 +205,11 @@ Mesh3D ResourceResolver::DecodeModel(const ModelHandle& handle, std::uint32_t te
     default: throw std::runtime_error("Invalid glTF mesh index component type");
     }
   }
+  mesh.ComputeBounds();
   return mesh;
 }
 
-struct ResourceResolver::State
+struct BasicSceneProvider::State
 {
   struct Request
   {
@@ -209,12 +226,12 @@ struct ResourceResolver::State
   struct MeshRequest
   {
     ModelHandle source;
-    std::shared_future<ResolvedMesh> base;
     std::promise<ResolvedMesh> promise;
   };
   struct DecodedMesh
   {
     std::shared_ptr<MeshRequest> request;
+    AABB bounds;
     std::vector<ResolvedMeshVertex> vertices;
     std::vector<std::uint32_t> indices;
   };
@@ -253,7 +270,7 @@ struct ResourceResolver::State
     }
     for (const auto& [key, sampler] : samplers)
       device.DestroySampler(sampler);
-    const auto failure = std::make_exception_ptr(std::runtime_error("Resource resolver shut down"));
+    const auto failure = std::make_exception_ptr(std::runtime_error("Scene provider shut down"));
     for (auto buffer : meshBuffers)
       device.DestroyBuffer(buffer);
     for (const auto& request : queue)
@@ -293,10 +310,10 @@ struct ResourceResolver::State
     const auto count = mesh.indices.empty() ? mesh.vertices.size() : mesh.indices.size();
     if (mesh.topology != PrimitiveTopology::TriangleList || count % 3 || count == 0)
       throw std::invalid_argument("Mesh resolution requires a nonempty triangle list");
-    if (mesh.vertices.size() > UINT32_MAX || count > UINT32_MAX / (request->base.valid() ? 2 : 1))
+    if (mesh.vertices.size() > UINT32_MAX || count > UINT32_MAX)
       throw std::invalid_argument("Mesh exceeds 32-bit draw limits");
 
-    DecodedMesh data{.request = request};
+    DecodedMesh data{.request = request, .bounds = mesh.bounds};
     const auto index = [&](std::size_t i)
     {
       const auto result = mesh.indices.empty() ? static_cast<std::uint32_t>(i) : mesh.indices[i];
@@ -304,34 +321,22 @@ struct ResourceResolver::State
         throw std::invalid_argument("Mesh index is out of bounds");
       return result;
     };
-    if (request->base.valid())
-    {
-      data.indices.reserve(count * 2);
-      for (std::size_t i = 0; i < count; i += 3)
-      {
-        const auto a = index(i), b = index(i + 1), c = index(i + 2);
-        data.indices.insert(data.indices.end(), {a, b, b, c, c, a});
-      }
-    }
-    else
-    {
-      data.indices.reserve(count);
-      for (std::size_t i = 0; i < count; ++i)
-        data.indices.push_back(index(i));
+    data.indices.reserve(count);
+    for (std::size_t i = 0; i < count; ++i)
+      data.indices.push_back(index(i));
 
-      std::vector<Vec2> secondUV;
-      if (const auto source = request->source.GetSource(); std::holds_alternative<GLTFModel>(source))
-      {
-        const auto& gltf = std::get<GLTFModel>(source);
-        secondUV = DecodeTexcoords(*gltf.asset, gltf.asset->primitives.at(gltf.primitive), 1, mesh.vertices.size());
-      }
-      data.vertices.reserve(mesh.vertices.size());
-      for (std::size_t i = 0; i < mesh.vertices.size(); ++i)
-      {
-        const auto& vertex = mesh.vertices[i];
-        data.vertices.push_back({vertex.position, vertex.uv, vertex.normal,
-                                 Vec4(vertex.uv, secondUV.empty() ? Vec2(0) : secondUV[i])});
-      }
+    std::vector<Vec2> secondUV;
+    if (const auto source = request->source.GetSource(); std::holds_alternative<GLTFModel>(source))
+    {
+      const auto& gltf = std::get<GLTFModel>(source);
+      secondUV = DecodeTexcoords(*gltf.asset, gltf.asset->primitives.at(gltf.primitive), 1, mesh.vertices.size());
+    }
+    data.vertices.reserve(mesh.vertices.size());
+    for (std::size_t i = 0; i < mesh.vertices.size(); ++i)
+    {
+      const auto& vertex = mesh.vertices[i];
+      data.vertices.push_back({vertex.position, vertex.uv, vertex.normal,
+                               Vec4(vertex.uv, secondUV.empty() ? Vec2(0) : secondUV[i])});
     }
     const std::scoped_lock lock(mutex);
     meshes.push_back(std::move(data));
@@ -387,28 +392,44 @@ struct ResourceResolver::State
   std::jthread worker;
 };
 
-ResourceResolver::ResourceResolver(IRenderDevice& device) : m_state(std::make_unique<State>(device)) {}
-ResourceResolver::~ResourceResolver() = default;
-
-std::shared_ptr<ResourceResolver> ResourceResolver::Acquire(IRenderDevice& device)
+BasicSceneProvider::BasicSceneProvider(Scene scene,
+    std::shared_ptr<const Graph::MaterialSystem> materials)
+    : m_materials(std::move(materials)), m_scene(std::move(scene))
 {
-  static std::mutex mutex;
-  static std::map<IRenderDevice*, std::weak_ptr<ResourceResolver>> devices;
-  const std::scoped_lock lock(mutex);
-  std::erase_if(devices, [](const auto& entry) { return entry.second.expired(); });
-  auto& entry = devices[&device];
-  if (auto existing = entry.lock())
-    return existing;
-  if (const auto capabilities = device.GetCapabilities(); !capabilities.bindlessResources)
-    throw std::runtime_error("Lighthouse Extended requires a Vulkan device with bindless descriptor indexing. "
-                             "Bindless rendering is unavailable on " + capabilities.deviceName);
-  auto resolver = std::shared_ptr<ResourceResolver>(new ResourceResolver(device));
-  entry = resolver;
-  return resolver;
+  if (!m_materials)
+  {
+    auto builtins = std::make_shared<Graph::MaterialSystem>();
+    builtins->RegisterBuiltins();
+    m_materials = std::move(builtins);
+  }
+}
+BasicSceneProvider::~BasicSceneProvider() = default;
+
+void BasicSceneProvider::BuildGraph(TechniqueBuildContext& context)
+{
+  const auto capabilities = context.device.GetCapabilities();
+  if (!capabilities.bindlessResources)
+    throw std::runtime_error("BasicSceneProvider requires bindless rendering. Unavailable on " +
+                             capabilities.deviceName);
+  if (!m_state)
+    m_state = std::make_unique<State>(context.device);
+  if (&m_state->device != &context.device)
+    throw std::logic_error("Scene provider cannot change render devices");
+  DiscoverCameras();
+  m_uploads = BuildUploadGraph(context.graph);
+  PrepareMeshes(context.device);
+  for (auto& page : m_pages)
+  {
+    page.instances = page.storage->Import(context.graph, MeshPageStorage::Instances, "Scene instances");
+    page.transforms = page.storage->Import(context.graph, MeshPageStorage::Transforms, "Scene transforms");
+  }
+  PrepareLights(context.device, context.graph);
 }
 
-std::shared_future<ResolvedTexture> ResourceResolver::Resolve(TextureHandle texture, bool srgb)
+std::shared_future<ResolvedTexture> BasicSceneProvider::Resolve(TextureHandle texture, bool srgb)
 {
+  if (!m_state)
+    throw std::logic_error("Build the scene provider before resolving resources");
   const auto source = texture.GetSource();
   std::visit([&](const auto& storage)
   {
@@ -447,14 +468,13 @@ std::shared_future<ResolvedTexture> ResourceResolver::Resolve(TextureHandle text
   return future;
 }
 
-std::shared_future<ResolvedMesh> ResourceResolver::Resolve(ModelHandle model, bool wireframe)
+std::shared_future<ResolvedMesh> BasicSceneProvider::Resolve(ModelHandle model)
 {
+  if (!m_state)
+    throw std::logic_error("Build the scene provider before resolving resources");
   if (!model)
     throw std::invalid_argument("Cannot resolve an empty mesh handle");
-  const MeshKey key{model.GetID(), model.GetRevision(), wireframe};
-  // Queue the underlying triangle geometry first. The wire index upload
-  // retains that result and never allocates another vertex or triangle buffer.
-  auto base = wireframe ? Resolve(model, false) : std::shared_future<ResolvedMesh>{};
+  const MeshKey key{model.GetID(), model.GetRevision()};
   const std::scoped_lock lock(m_state->mutex);
   if (const auto existing = m_state->meshFutures.find(key); existing != m_state->meshFutures.end())
   {
@@ -463,7 +483,7 @@ std::shared_future<ResolvedMesh> ResourceResolver::Resolve(ModelHandle model, bo
   }
 
   auto request = std::make_shared<State::MeshRequest>(
-      State::MeshRequest{std::move(model), std::move(base), {}});
+      State::MeshRequest{std::move(model), {}});
   auto future = request->promise.get_future().share();
   const auto cached = m_state->meshFutures.emplace(key, future).first;
   try { m_state->queue.push_back(std::move(request)); }
@@ -474,8 +494,10 @@ std::shared_future<ResolvedMesh> ResourceResolver::Resolve(ModelHandle model, bo
   return future;
 }
 
-std::shared_future<ResolvedMaterial> ResourceResolver::Resolve(const MaterialHandle& material)
+std::shared_future<ResolvedMaterial> BasicSceneProvider::Resolve(const MaterialHandle& material)
 {
+  if (!m_state)
+    throw std::logic_error("Build the scene provider before resolving resources");
   const MaterialKey key{material.GetID(), material.GetRevision()};
   const std::scoped_lock requests(m_state->materialRequests);
   if (const auto existing = m_state->materialFutures.find(key); existing != m_state->materialFutures.end())
@@ -549,8 +571,10 @@ std::shared_future<ResolvedMaterial> ResourceResolver::Resolve(const MaterialHan
   return future;
 }
 
-ResourceResolver::Statistics ResourceResolver::GetStatistics() const
+BasicSceneProvider::Statistics BasicSceneProvider::GetStatistics() const
 {
+  if (!m_state)
+    return {};
   Statistics statistics;
   {
     const std::scoped_lock lock(m_state->mutex);
@@ -561,15 +585,13 @@ ResourceResolver::Statistics ResourceResolver::GetStatistics() const
   return statistics;
 }
 
-BindlessResourceTable& ResourceResolver::GetTable() const
+BindlessResourceTable& BasicSceneProvider::GetTable() const
 {
   return *m_state->table;
 }
 
-RenderGraphResource ResourceResolver::BuildUploadGraph(RenderGraph& graph)
+RenderGraphResource BasicSceneProvider::BuildUploadGraph(RenderGraph& graph)
 {
-  if (const auto* previous = graph.Blackboard().try_get<UploadDependency>())
-    return previous->id;
   auto resource = graph.Import("GPU asset uploads", UploadDependency::Desc{}, UploadDependency{});
   const auto& pass = graph.AddPass<RenderGraphResource>("Upload resolved resources",
       [resource](RenderGraph::Builder& builder, auto& data)
@@ -583,11 +605,10 @@ RenderGraphResource ResourceResolver::BuildUploadGraph(RenderGraph& graph)
         owner->RecordMaterialUploads(context);
         owner->RecordMeshUploads(context);
       });
-  graph.Blackboard().add<UploadDependency>(UploadDependency{pass});
   return pass;
 }
 
-void ResourceResolver::RecordUploads(RenderGraphExecutePassContext& context)
+void BasicSceneProvider::RecordUploads(RenderGraphExecutePassContext& context)
 {
   struct Upload
   {
@@ -661,7 +682,7 @@ void ResourceResolver::RecordUploads(RenderGraphExecutePassContext& context)
       auto desc = decoded->pixels.ToImageDesc(ImageUsage::Sampled | ImageUsage::TransferDestination |
                                              ImageUsage::TransferSource);
       if (desc.type != ImageType::Image2D)
-        throw std::invalid_argument("Resource resolver requires a 2D texture");
+        throw std::invalid_argument("BasicSceneProvider requires a 2D texture");
       std::vector<std::byte> bytes;
       std::vector<BufferImageCopyRegion> copies;
       const auto alignment = std::lcm(std::size_t{4}, ImageData::BytesPerPixel(desc.format));
@@ -708,7 +729,7 @@ void ResourceResolver::RecordUploads(RenderGraphExecutePassContext& context)
   }
 }
 
-void ResourceResolver::RecordMaterialUploads(RenderGraphExecutePassContext& context)
+void BasicSceneProvider::RecordMaterialUploads(RenderGraphExecutePassContext& context)
 {
   std::vector<std::shared_ptr<State::MaterialRequest>> ready;
   {
@@ -812,23 +833,17 @@ void ResourceResolver::RecordMaterialUploads(RenderGraphExecutePassContext& cont
 }
 
 
-void ResourceResolver::RecordMeshUploads(RenderGraphExecutePassContext& context)
+void BasicSceneProvider::RecordMeshUploads(RenderGraphExecutePassContext& context)
 {
   constexpr std::size_t maxMeshes = 16;
   std::vector<State::DecodedMesh> ready;
   ready.reserve(maxMeshes);
   {
     const std::scoped_lock lock(m_state->mutex);
-    for (auto it = m_state->meshes.begin(); it != m_state->meshes.end() && ready.size() < maxMeshes;)
+    while (!m_state->meshes.empty() && ready.size() < maxMeshes)
     {
-      const auto& base = it->request->base;
-      if (!base.valid() || base.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
-      {
-        ready.push_back(std::move(*it));
-        it = m_state->meshes.erase(it);
-      }
-      else
-        ++it;
+      ready.push_back(std::move(m_state->meshes.front()));
+      m_state->meshes.pop_front();
     }
   }
 
@@ -911,22 +926,13 @@ void ResourceResolver::RecordMeshUploads(RenderGraphExecutePassContext& context)
         }
       };
 
-      if (data.request->base.valid())
-      {
-        upload.mesh = data.request->base.get();
-        upload.mesh.wireIndices = prepare(std::as_bytes(std::span(data.indices)), BufferUsage::Index,
-                                          PipelineAccess::IndexRead);
-        upload.mesh.wireIndexCount = static_cast<std::uint32_t>(data.indices.size());
-      }
-      else
-      {
-        upload.mesh.vertices = prepare(std::as_bytes(std::span(data.vertices)), BufferUsage::Vertex,
-                                        PipelineAccess::VertexAttributeRead);
-        upload.mesh.indices = prepare(std::as_bytes(std::span(data.indices)), BufferUsage::Index,
-                                       PipelineAccess::IndexRead);
-        upload.mesh.vertexCount = static_cast<std::uint32_t>(data.vertices.size());
-        upload.mesh.indexCount = static_cast<std::uint32_t>(data.indices.size());
-      }
+      upload.mesh.vertices = prepare(std::as_bytes(std::span(data.vertices)), BufferUsage::Vertex,
+                                      PipelineAccess::VertexAttributeRead);
+      upload.mesh.indices = prepare(std::as_bytes(std::span(data.indices)), BufferUsage::Index,
+                                     PipelineAccess::IndexRead);
+      upload.mesh.vertexCount = static_cast<std::uint32_t>(data.vertices.size());
+      upload.mesh.bounds = data.bounds;
+      upload.mesh.indexCount = static_cast<std::uint32_t>(data.indices.size());
     }
     catch (...)
     {
@@ -952,4 +958,186 @@ void ResourceResolver::RecordMeshUploads(RenderGraphExecutePassContext& context)
     }
 }
 
+
+MaterialHandle BasicSceneProvider::LegacyMaterial(const Graph::MaterialSystem& materials, const MaterialHandle& source)
+{
+  const auto id = source.GetID();
+  const auto revision = source.GetRevision();
+  if (const auto existing = m_legacy.find(id);
+      existing != m_legacy.end() && existing->second.first == revision)
+    return existing->second.second;
+
+  const auto legacy = LegacyAsset(source);
+  const auto factor = legacy.baseColorFactor;
+  auto material = materials.CreateMaterialInstance(
+      "lighthouse.unlit.standard", {{"Color", Vec3(factor)}, {"Opacity", factor.a}});
+  if (const auto texture = BaseColorTexture(source))
+  {
+    auto coordinates = source.GetTextureCoordinates("baseColor");
+    if (!coordinates && legacy.baseColorTexture)
+      coordinates = MaterialTextureCoordinates{.channel = legacy.baseColorTexture->texCoord};
+    material.SetTexture("baseColor", texture, coordinates);
+  }
+  return m_legacy.insert_or_assign(id, std::pair(revision, std::move(material))).first->second.second;
+}
+
+void BasicSceneProvider::PrepareMeshes(IRenderDevice& device)
+{
+  m_pages.clear();
+  std::vector<UVec4> instances;
+  std::vector<Mat4> transforms;
+  auto storage = std::make_shared<MeshPageStorage>(device);
+  const auto& registry = m_scene.Registry();
+  for (auto entity : registry.view<MeshRender>())
+  {
+    const auto& component = registry.get<MeshRender>(entity);
+    if (!component.visible || !component.mesh)
+      continue;
+
+    const Mat4 world = SceneWorldMatrix(registry, entity);
+
+    if (storage->draws.size() == UINT32_MAX)
+      throw std::runtime_error("Basic scene provider exceeds 32-bit draw limits");
+    const auto record = static_cast<std::uint32_t>(storage->draws.size());
+    auto& draw = storage->draws.emplace_back();
+    draw.material = component.material;
+    draw.geometry = Resolve(component.mesh);
+    const auto instance = draw.material.GetGraphInstance();
+    if (instance && instance->GetMaterial()->shadingType == "lighthouse.lit")
+      draw.preparedMaterial = std::make_shared<std::shared_future<ResolvedMaterial>>(Resolve(draw.material));
+    try
+    {
+      draw.unlitMaterial = m_materials->GetUnlitMaterialInstance(draw.material);
+      if (!draw.unlitMaterial.GetGraphInstance())
+        draw.unlitMaterial = LegacyMaterial(*m_materials, draw.material);
+      draw.preparedUnlitMaterial = draw.unlitMaterial.GetID() == draw.material.GetID() && draw.preparedMaterial
+          ? draw.preparedMaterial
+          : std::make_shared<std::shared_future<ResolvedMaterial>>(Resolve(draw.unlitMaterial));
+    }
+    catch (const std::logic_error&)
+    {
+      draw.unlitPreparationError = std::current_exception();
+    }
+    catch (const std::runtime_error&)
+    {
+      draw.unlitPreparationError = std::current_exception();
+    }
+    storage->entities.push_back(entity);
+    storage->materialRevisions.push_back(draw.material.GetRevision());
+    instances.emplace_back(record, record, 0, 0);
+    transforms.push_back(world);
+  }
+  if (storage->draws.empty())
+    return;
+  storage->Upload(MeshPageStorage::Instances, AsBytes(instances), BufferUsage::Storage);
+  storage->Upload(MeshPageStorage::Transforms, AsBytes(transforms), BufferUsage::Storage);
+  storage->transforms = std::move(transforms);
+  m_pages.push_back({.draws = storage->draws, .storage = std::move(storage)});
+}
+
+void BasicSceneProvider::DiscoverCameras()
+{
+  m_cameras.clear();
+  auto cameras = m_scene.Registry().view<CameraComponent>();
+  for (const auto entity : cameras)
+    for (const auto& entry : cameras.get<CameraComponent>(entity).EffectiveViews())
+      if (auto frame = entry.second.lock(); frame && frame->active)
+        m_cameras.push_back(std::move(frame));
+}
+
+void BasicSceneProvider::PrepareFrame()
+{
+  DiscoverCameras();
+  for (const auto& page : m_pages)
+  {
+    auto& storage = *page.storage;
+    const auto& registry = m_scene.Registry();
+    bool transformsChanged = false;
+    for (std::size_t i = 0; i < storage.draws.size(); ++i)
+    {
+      auto& draw = storage.draws[i];
+      if (storage.materialRevisions[i] != draw.material.GetRevision())
+      {
+        if (draw.preparedMaterial)
+          *draw.preparedMaterial = Resolve(draw.material);
+        if (draw.preparedUnlitMaterial && draw.preparedUnlitMaterial != draw.preparedMaterial)
+        {
+          if (!draw.material.GetGraphInstance())
+            draw.unlitMaterial = LegacyMaterial(*m_materials, draw.material);
+          *draw.preparedUnlitMaterial = Resolve(draw.unlitMaterial);
+        }
+        storage.materialRevisions[i] = draw.material.GetRevision();
+      }
+      const auto transform = SceneWorldMatrix(registry, storage.entities[i]);
+      if (storage.transforms[i] != transform)
+      {
+        storage.transforms[i] = transform;
+        transformsChanged = true;
+      }
+    }
+    if (!transformsChanged)
+      continue;
+    const auto bytes = AsBytes(storage.transforms);
+    const auto handle = storage.buffers[MeshPageStorage::Transforms].handle;
+    auto mapped = storage.device.MapMemory(handle);
+    std::memcpy(mapped.data(), bytes.data(), bytes.size());
+    storage.device.FlushMappedMemoryRange(handle, 0, bytes.size());
+    storage.device.UnmapMemory(handle);
+  }
+}
+
+struct LightStorage
+{
+  explicit LightStorage(IRenderDevice& device) : device(device) {}
+  ~LightStorage()
+  {
+    if (buffer) device.DestroyBuffer(buffer);
+  }
+
+  IRenderDevice& device;
+  BufferHandle buffer{};
+  ImportedRenderGraphBuffer::Desc desc{};
+  std::uint32_t count{};
+};
+
+static_assert(sizeof(LightPage::Light) == 64);
+
+void BasicSceneProvider::PrepareLights(IRenderDevice& device, RenderGraph& graph)
+{
+  std::vector<LightPage::Light> lights;
+  const auto& registry = m_scene.Registry();
+  for (const auto entity : registry.view<Light>())
+  {
+    const auto& light = registry.get<Light>(entity);
+    if (!light.enabled || light.intensity <= 0 ||
+        (light.type != LightType::Directional && light.range <= 0))
+      continue;
+
+    const Mat4 world = SceneWorldMatrix(registry, entity);
+    if (lights.size() == LightPage::MaxLights)
+      throw std::invalid_argument("BasicSceneProvider supports at most " + std::to_string(LightPage::MaxLights) +
+                                  " enabled lights");
+    auto direction = -Vec3(world[2]);
+    const auto length = glm::length(direction);
+    direction = length > 0 ? direction / length : Vec3(0, 0, -1);
+    lights.push_back({Vec4(Vec3(world[3]), light.range), Vec4(direction, float(light.type)),
+        Vec4(light.color * light.intensity, 0),
+        {std::cos(glm::radians(light.innerAngle)), std::cos(glm::radians(light.outerAngle)), 0, 0}});
+  }
+
+  if (lights.empty())
+  {
+    m_lights = {};
+    return;
+  }
+  auto storage = std::make_shared<LightStorage>(device);
+  const auto bytes = std::as_bytes(std::span(lights));
+  storage->desc = {bytes.size(), BufferUsage::Uniform};
+  storage->buffer = device.CreateBuffer({
+      .size = bytes.size(), .usage = BufferUsage::Uniform, .initialData = bytes});
+  storage->count = static_cast<std::uint32_t>(lights.size());
+  m_lights = {
+      .buffer = graph.Import("Scene lights", storage->desc, ImportedRenderGraphBuffer{storage->buffer}),
+      .count = storage->count, .storage = std::move(storage)};
+}
 }

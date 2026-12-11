@@ -28,8 +28,20 @@ public:
   }
   static ModelResource FromData(Mesh3D mesh)
   {
+    mesh.ComputeBounds();
     return ModelResource(
         OwnedModel{std::make_shared<const Mesh3D>(std::move(mesh))});
+  }
+  AABB GetBounds() const
+  {
+    if (!*this)
+      return {};
+    return std::visit([](const auto& source) -> AABB {
+      if constexpr (std::is_same_v<std::decay_t<decltype(source)>, GLTFModel>)
+        return source.asset->primitives.at(source.primitive).bounds;
+      else
+        return source.mesh->bounds;
+    }, GetSource());
   }
 
 private:

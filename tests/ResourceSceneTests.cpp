@@ -106,7 +106,7 @@ TEST_F(ResourceSceneTest, LoadErrorsLeaveExistingResourceUnchanged)
             std::get<Resource::GLTFScene>(model.GetSource()).asset);
 }
 
-#include <Lighthouse/Extended/World/Entity/Camera.hpp>
+#include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
 #include <Lighthouse/Extended/World/Entity/MeshRender.hpp>
 #include <Lighthouse/Extended/World/Entity/Transform.hpp>
 
@@ -159,7 +159,7 @@ TEST_F(ResourceSceneTest, CreatesIndependentScenesAndSharedPartHandles)
   {
     ++transforms;
     const auto& transform = scene.Registry().get<Transform>(entity);
-    if (scene.Registry().all_of<Camera>(entity))
+    if (scene.Registry().all_of<CameraComponent>(entity))
     {
       ++cameras;
       EXPECT_TRUE(transform.HasParent());
@@ -167,7 +167,7 @@ TEST_F(ResourceSceneTest, CreatesIndependentScenesAndSharedPartHandles)
       EXPECT_EQ(
           scene.Registry().get<Transform>(*transform.GetParent()).GetPos().x,
           1.0f);
-      EXPECT_TRUE(scene.Registry().get<Camera>(entity).source.has_value());
+      EXPECT_TRUE(scene.Registry().get<CameraComponent>(entity).source.has_value());
     }
     if (scene.Registry().all_of<MeshRender>(entity))
     {
@@ -635,7 +635,7 @@ TEST_F(ResourceSceneTest, ImportsGLTFSceneMoreThanOnceWithSharedResources)
     EXPECT_EQ(target.get<EntityName>(imported).value, "Helmet mesh");
     EXPECT_EQ(target.get<Transform>(imported).GetParent(), result->rootEntities.front());
     EXPECT_EQ(target.get<Transform>(imported).GetMatrix(), sourceMeshMatrix);
-    ASSERT_TRUE(target.all_of<Camera>(imported));
+    ASSERT_TRUE(target.all_of<CameraComponent>(imported));
     EXPECT_EQ(target.get<Light>(imported).intensity, 4.0f);
 
     const auto& mesh = target.get<MeshRender>(imported);

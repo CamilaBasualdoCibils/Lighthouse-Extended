@@ -1,3 +1,4 @@
+#include <Lighthouse/Extended/Rendering/Feature/Scene/BasicSceneProvider.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Wireframe/WireframeRenderFeature.hpp>
 
 #include <Lighthouse/Extended/EmbeddedResources.hpp>
@@ -52,9 +53,9 @@ public:
             .bindings = {{.stride = sizeof(MeshPage::Vertex)}},
             .attributes = {{.location = 0, .format = VertexFormat::Float3,
                             .offset = offsetof(MeshPage::Vertex, position)}}},
-        .topology = PrimitiveTopology::LineList, .colorFormats = {colorFormat},
+        .topology = PrimitiveTopology::TriangleList, .colorFormats = {colorFormat},
         .depthFormat = depthFormat, .layout = m_layout,
-        .depthStencil = {.depthTest = true, .depthWrite = true}});
+        .depthStencil = {.depthTest = true, .depthWrite = true}, .polygonMode = PolygonMode::Line});
     if (!m_pipeline)
       throw std::runtime_error("Wireframe pipeline creation failed");
 
@@ -100,11 +101,11 @@ public:
       for (std::uint32_t i = 0; i < page.draws.size(); ++i)
       {
         const auto& draw = page.draws[i];
-        const auto* mesh = MeshPage::Draw::TryGet(draw.wireGeometry);
-        if (draw.wireGeometry.valid() && !mesh)
+        const auto* mesh = MeshPage::Draw::TryGet(draw.geometry);
+        if (!mesh)
           continue;
-        const auto vertexBuffer = mesh ? mesh->vertices : buffer(page.vertices);
-        const auto indexBuffer = mesh ? mesh->wireIndices : buffer(page.wireIndices);
+        const auto vertexBuffer = mesh->vertices;
+        const auto indexBuffer = mesh->indices;
         if (boundVertices != vertexBuffer)
         {
           commands.BindVertexBuffer(vertexBuffer, sizeof(MeshPage::Vertex));
@@ -116,8 +117,7 @@ public:
           boundIndices = indexBuffer;
         }
         commands.SetDrawIndex(i);
-        commands.DrawIndexedRange(mesh ? mesh->wireIndexCount : draw.indexCount * 2,
-                                  mesh ? 0 : draw.firstIndex * 2, 0);
+        commands.DrawIndexedRange(mesh->indexCount, 0, 0);
       }
     }
   }
@@ -142,23 +142,18 @@ RenderFeatureResult WireframeRenderFeature::BuildGraph(RenderFeatureBuildContext
 {
   RenderFeatureResult result;
   auto& colors = result.outputs[ColorOutput];
-  const auto pages = GetSceneProvider().BuildGraph({context.graph});
-  std::size_t pageCount = 0;
-  for (const auto& page : pages)
-  {
-    if (page.draws.empty())
-      continue;
-    if (page.wireIndices == kInvalidGraphResource &&
-        std::ranges::any_of(page.draws, [](const auto& draw) { return !draw.wireGeometry.valid(); }))
-      throw std::logic_error("Wireframe requires a SceneMeshView with wire indices enabled");
-    ++pageCount;
-  }
+  const auto provider = std::dynamic_pointer_cast<BasicSceneProvider>(context.provider);
+  if (!provider)
+    throw std::invalid_argument("Wireframe requires BasicSceneProvider");
+  const auto& pages = provider->Meshes();
+  const auto pageCount = pages.size();
+  const auto uploads = provider->Uploads();
   auto draw = std::make_shared<WireframeDraw>(context.device);
-  draw->Initialize(pageCount, context.family.views.size());
+  draw->Initialize(pageCount, context.frame->views.size());
 
-  for (std::size_t i = 0; i < context.family.views.size(); ++i)
+  for (std::size_t i = 0; i < context.frame->views.size(); ++i)
   {
-    const auto& view = context.family.views[i];
+    const auto& view = context.frame->views[i];
     const auto size = view.resolution;
     struct Pass
     {
@@ -166,19 +161,14 @@ RenderFeatureResult WireframeRenderFeature::BuildGraph(RenderFeatureBuildContext
       std::vector<MeshPage> pages;
     };
     const auto& pass = context.graph.AddPass<Pass>("Wireframe",
-        [size, &pages](RenderGraph::Builder& builder, Pass& data)
+        [size, &pages, uploads](RenderGraph::Builder& builder, Pass& data)
         {
+          builder.Read(uploads);
           for (const auto& page : pages)
           {
             if (page.draws.empty())
               continue;
             auto& wire = data.pages.emplace_back(page);
-            if (wire.geometryUploads != kInvalidGraphResource)
-              builder.Read(wire.geometryUploads);
-            if (wire.vertices != kInvalidGraphResource)
-              wire.vertices = builder.Read(wire.vertices);
-            if (wire.wireIndices != kInvalidGraphResource)
-              wire.wireIndices = builder.Read(wire.wireIndices);
             wire.instances = builder.Read(wire.instances);
             wire.transforms = builder.Read(wire.transforms);
           }

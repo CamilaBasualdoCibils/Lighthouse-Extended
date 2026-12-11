@@ -1,3 +1,5 @@
+#include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Scene/BasicSceneProvider.hpp>
 #include <Lighthouse/Backends/IO/GLFW/GLFWBackend.hpp>
 #include <Lighthouse/Engine/Engine.hpp>
 #include <Lighthouse/Extended/Core/ApplicationExtended.hpp>
@@ -111,14 +113,13 @@ Scene MakeScene()
   return scene;
 }
 
-RenderViewFamily MakeView(std::uint32_t width, std::uint32_t height)
+void PositionCamera(Entity& camera, std::uint32_t width, std::uint32_t height)
 {
   const auto aspect = float(width) / float(height);
   const Vec3 eye{0, 0, std::max(10.0f, 14.0f / aspect)};
-  return {{RenderViewData{.id = 1,
-      .view = glm::lookAtRH(eye, Vec3(0), Vec3(0, 1, 0)),
-      .projection = glm::perspectiveRH_ZO(glm::radians(31.0f), aspect, .1f, eye.z + 20.0f),
-      .cameraPosition = eye, .resolution = {width, height}}}};
+  camera.Get<Transform>().SetMatrix(glm::inverse(glm::lookAtRH(eye, Vec3(0), Vec3(0, 1, 0))));
+  camera.Get<CameraComponent>().projection = CameraAsset::Perspective{
+      .yfov = glm::radians(31.0f), .zfar = eye.z + 20.0f, .znear = .1f};
 }
 
 class MaterialsExample final : public IApplicationExtended
@@ -134,44 +135,14 @@ public:
     const auto size = m_window->GetWindow()->GetFramebufferSize();
     m_resolution = {std::max(size.width, 1u), std::max(size.height, 1u)};
 
-    auto provider = std::make_shared<SceneProvider>(*composer.GetRenderDevice());
-    provider->AddProvider<SceneMeshView>();
-    provider->AddProvider<SceneLightView>();
-    provider->SetScene(MakeScene());
-    m_view = &GetRenderer().CreateGraphOutputView();
-    m_view->SetViewFamily(MakeView(m_resolution.x, m_resolution.y));
-    m_view->SetRenderFeature<ForwardRenderFeature>(std::move(provider));
+    auto scene = MakeScene();
+    m_camera = scene.CreateEntity("Window camera");
+    m_camera.Add<Transform>();
+    m_camera.Add<CameraComponent>();
+    PositionCamera(m_camera, m_resolution.x, m_resolution.y);
+    GetRenderer().SetSceneProvider(std::make_shared<BasicSceneProvider>(std::move(scene)));
+    GetRenderer().BindCamera(m_camera, handle).SetRenderFeature<ForwardRenderFeature>();
 
-    composer.AddLambdaTechnique([this](TechniqueBuildContext& context)
-    {
-      const auto& color = m_view->GetResult().outputs.at(ForwardRenderFeature::ColorOutput).front();
-      struct Pass
-      {
-        RenderGraphResource source, window;
-        UVec2 size;
-      };
-      context.graph.AddPass<Pass>("Present Forward materials",
-          [&](RenderGraph::Builder& builder, Pass& pass)
-          {
-            pass.source = builder.Read(color.image);
-            pass.window = builder.Write(m_window->GetAcquiredImageAsRGResource());
-            pass.size = {color.viewport.width, color.viewport.height};
-            builder.SetSideEffect();
-          },
-          [](const Pass& pass, FrameGraphPassResources& resources, RenderGraphExecutePassContext& execute)
-          {
-            const auto& source = resources.get<RenderGraphImage>(pass.source);
-            const auto& window = resources.get<ImportedOutputImage>(pass.window);
-            if (!window.currentImage)
-              return;
-            auto& commands = *execute.commandList;
-            TransitionImage(commands, source.handle, source.layout, ImageLayout::TransferSource, source.subresource);
-            TransitionImage(commands, window.currentImage, window.layout, ImageLayout::TransferDestination);
-            commands.BlitImage(source.handle, window.currentImage,
-                {.srcOffsets = {UVec3(0), UVec3(pass.size, 1)},
-                 .dstOffsets = {UVec3(0), UVec3(pass.size, 1)}}, ImageFilter::Nearest);
-          });
-    });
     composer.Compile();
   }
 
@@ -183,16 +154,15 @@ public:
     if (m_resolution != UVec2(size.width, size.height))
     {
       m_resolution = {size.width, size.height};
-      m_view->SetViewFamily(MakeView(m_resolution.x, m_resolution.y));
-      GetComposer().GetRenderDevice()->WaitIdle();
+      PositionCamera(m_camera, m_resolution.x, m_resolution.y);
       GetComposer().Compile();
     }
     GetComposer().Render();
   }
 
 private:
+  Entity m_camera;
   WindowView* m_window{};
-  GraphOutputView* m_view{};
   UVec2 m_resolution{};
 };
 } // namespace

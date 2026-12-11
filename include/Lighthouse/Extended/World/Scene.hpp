@@ -18,6 +18,8 @@ struct SceneImportResult
     SceneImportEntityMapping entityMapping;
 };
 
+Mat4 SceneWorldMatrix(const entt::registry&, EntityID);
+
 class Scene {
 public:
  explicit Scene(std::string name);
@@ -25,6 +27,10 @@ public:
  // The import transform is local to the given parent, or to the destination root.
  // Importing from another handle to this same registry is an error.
  SceneImportResult Import(const Scene& source, const SceneImportOptions& options = {});
+ bool Contains(const Entity& entity) const noexcept
+ {
+   return entity.m_registry.lock() == entity_registry && entity.IsValid();
+ }
  Entity CreateEntity(std::string name);
  const std::string& Name() const;
  entt::registry& Registry() { return *entity_registry; }

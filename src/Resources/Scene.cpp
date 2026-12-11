@@ -1,6 +1,6 @@
 #include <Lighthouse/Extended/Resources/Scene.hpp>
 #include "SceneMaterialImport.hpp"
-#include <Lighthouse/Extended/World/Entity/Camera.hpp>
+#include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
 #include <Lighthouse/Extended/World/Entity/Light.hpp>
 #include <spdlog/spdlog.h>
 #include <Lighthouse/Extended/World/Entity/MeshRender.hpp>
@@ -207,7 +207,7 @@ Scene SceneResource::GetScene(std::size_t index) const
     if (item.parent)
       transform.SetParent(*item.parent);
     if (node.camera)
-      entity.Add<Camera>(asset->cameras.at(*node.camera));
+      entity.Add<CameraComponent>(asset->cameras.at(*node.camera));
     if (node.light)
     {
       if (*node.light >= asset->lights.size())
