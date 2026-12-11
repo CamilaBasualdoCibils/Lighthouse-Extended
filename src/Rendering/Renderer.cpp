@@ -1,3 +1,5 @@
+#include <Lighthouse/Extended/World/Entity/XRCameraComponent.hpp>
+#include <Lighthouse/Extended/World/Entity/XROriginComponent.hpp>
 #include <Lighthouse/Extended/Rendering/Renderer.hpp>
 #include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
 #include <Lighthouse/Engine/Rendering/RenderGraphComposer.hpp>
@@ -7,15 +9,15 @@
 
 namespace Lighthouse
 {
-void GraphOutputView::Invalidate() noexcept
+void RenderFeatureView::Invalidate() noexcept
 {
   m_dirty = true;
   m_result = {};
 }
 
-bool GraphOutputView::NeedsRebuild() const noexcept { return m_dirty; }
+bool RenderFeatureView::NeedsRebuild() const noexcept { return m_dirty; }
 
-void GraphOutputView::BuildGraph(TechniqueBuildContext& context,
+void RenderFeatureView::BuildGraph(TechniqueBuildContext& context,
                                  const std::shared_ptr<ISceneProvider>& provider)
 {
   m_result = {};
@@ -27,125 +29,127 @@ void GraphOutputView::BuildGraph(TechniqueBuildContext& context,
   m_dirty = false;
 }
 
+bool Renderer::Owns(const RenderFeatureView& view) const noexcept
+{
+  return std::ranges::any_of(m_views, [&](const auto& entry) { return entry.get() == &view; });
+}
+
 void Renderer::SetSceneProvider(std::shared_ptr<ISceneProvider> provider)
 {
-  if (provider != m_provider)
-  {
-    for (auto& binding : m_bindings)
-      if (binding.camera.Has<CameraComponent>())
-        binding.camera.Get<CameraComponent>().m_views.erase(binding.id);
-    m_bindings.clear();
-    for (const auto& route : m_views)
-    {
-      if (route->m_frame)
-        route->m_frame->active = false;
-      route->Invalidate();
-    }
-    m_provider = std::move(provider);
-  }
+  if (provider == m_provider)
+    return;
+  for (const auto& view : m_views)
+    UnbindCamera(*view);
+  m_provider = std::move(provider);
 }
 
-GraphOutputView& Renderer::BindCamera(Entity camera, RenderViewHandle output)
+void Renderer::BindCamera(Entity camera, RenderFeatureView& view)
 {
-  if (!output || !m_provider || !m_provider->GetScene().Contains(camera) || !camera.Has<CameraComponent>())
-    throw std::invalid_argument("Binding requires a scene camera and render output");
-  for (const auto& binding : m_bindings)
-  {
-    if (!binding.present || binding.output != output)
-      continue;
-    auto& route = *binding.route;
-    if (binding.camera.ID() != camera.ID())
-    {
-      SetBinding(std::move(camera), output, route);
-      m_bindings.back().present = true;
-    }
-    return route;
-  }
-  auto& route = CreateGraphOutputView();
-  BindCamera(std::move(camera), output, route);
-  m_bindings.back().present = true;
-  return route;
-}
-
-void Renderer::BindCamera(Entity camera, RenderViewHandle output, GraphOutputView& route)
-{
-  if (!output)
-    throw std::invalid_argument("Camera binding requires an output");
-  SetBinding(std::move(camera), output, route);
-}
-
-void Renderer::BindCamera(Entity camera, UVec2 extent, GraphOutputView& route)
-{
-  if (!extent.x || !extent.y)
-    throw std::invalid_argument("Camera binding requires a nonzero extent");
-  SetBinding(std::move(camera), {}, route, extent);
-}
-
-void Renderer::SetBinding(Entity camera, RenderViewHandle output, GraphOutputView& route, UVec2 extent)
-{
-  if (!m_provider || !m_provider->GetScene().Contains(camera) || !camera.Has<CameraComponent>())
-    throw std::invalid_argument("Camera must belong to the renderer's scene");
-  if (std::ranges::none_of(m_views, [&](const auto& value) { return value.get() == &route; }))
-    throw std::invalid_argument("Camera route must belong to this renderer");
-  std::erase_if(m_bindings, [&](Binding& binding) {
-    if (binding.route != &route)
-      return false;
-    if (binding.camera.Has<CameraComponent>())
-      binding.camera.Get<CameraComponent>().m_views.erase(binding.id);
-    return true;
-  });
-  if (route.m_frame)
-    route.m_frame->active = false;
-  route.Invalidate();
+  if (!Owns(view))
+    throw std::invalid_argument("Render feature view belongs to a different renderer");
+  if (!m_provider || !m_provider->GetScene().Contains(camera) ||
+      camera.Has<CameraComponent>() == camera.Has<XRCameraComponent>())
+    throw std::invalid_argument("Expected a scene entity with exactly one camera component");
+  const auto* graph = GetView<GraphView>(view.m_output);
+  if (camera.Has<XRCameraComponent>() != (GetView<XRView>(view.m_output) != nullptr ||
+                                          (graph && bool(graph->XRSource()))))
+    throw std::invalid_argument("Camera projection type is incompatible with the output view");
+  if (view.m_bindingId && view.m_camera.ID() == camera.ID())
+    return;
+  UnbindCamera(view);
   static std::atomic<RenderViewID> nextBinding{1};
-  m_bindings.push_back({std::move(camera), output, &route,
-                        nextBinding.fetch_add(1, std::memory_order_relaxed), extent});
+  view.m_camera = std::move(camera);
+  view.m_bindingId = nextBinding.fetch_add(1, std::memory_order_relaxed);
+  view.Invalidate();
 }
 
-bool Renderer::UnbindCamera(const Entity& camera, RenderViewHandle output)
+void Renderer::UnbindCamera(RenderFeatureView& view)
 {
-  if (!m_provider || !m_provider->GetScene().Contains(camera))
-    return false;
-  return std::erase_if(m_bindings, [&](Binding& binding) {
-    if (binding.camera.ID() != camera.ID() || binding.output != output)
-      return false;
-    if (binding.camera.Has<CameraComponent>())
-      binding.camera.Get<CameraComponent>().m_views.erase(binding.id);
-    if (binding.route->m_frame)
-      binding.route->m_frame->active = false;
-    binding.route->Invalidate();
-    return true;
-  }) != 0;
+  if (!Owns(view))
+    throw std::invalid_argument("Render feature view belongs to a different renderer");
+  if (view.m_camera.Has<CameraComponent>())
+    view.m_camera.Get<CameraComponent>().m_views.erase(view.m_bindingId);
+  if (view.m_camera.Has<XRCameraComponent>())
+    view.m_camera.Get<XRCameraComponent>().m_views.erase(view.m_bindingId);
+  view.m_camera = {};
+  view.m_bindingId = 0;
+  if (view.m_frame)
+    view.m_frame->active = false;
+  view.Invalidate();
 }
 
 void Renderer::RefreshCameras(bool building)
 {
-  for (auto& binding : m_bindings)
+  for (const auto& owned : m_views)
   {
-    auto& frame = binding.route->m_frame;
+    auto& route = *owned;
+    if (!route.m_bindingId)
+      continue;
+    auto& entity = route.m_camera;
+    const bool regular = entity.Has<CameraComponent>();
+    const bool tracked = entity.Has<XRCameraComponent>();
+    if (regular == tracked)
+    {
+      UnbindCamera(route);
+      continue;
+    }
+    auto& frame = route.m_frame;
     if (building)
+    {
       frame = std::make_shared<PreparedCameraViews>();
+      route.m_compiledXRSource = {};
+    }
     if (!frame)
       continue;
     frame->active = false;
-    if (!binding.camera.Has<CameraComponent>())
-      continue;
 
-    auto& camera = binding.camera.Get<CameraComponent>();
-    auto world = SceneWorldMatrix(m_provider->GetScene().Registry(), binding.camera.ID());
-    Transform pose;
-    pose.SetMatrix(world);
-    world = glm::translate(Mat4(1), pose.GetPos()) * glm::mat4_cast(glm::normalize(pose.GetRot()));
-    const auto inverse = glm::inverse(world);
-    auto* output = m_composer->GetView(binding.output);
-    if (auto* xr = dynamic_cast<XRView*>(output))
+    const auto& registry = m_provider->GetScene().Registry();
+    auto transformEntity = entity.ID();
+    const XRView* xr = nullptr;
+    if (tracked)
     {
+      const auto* transform = registry.try_get<Transform>(entity.ID());
+      transformEntity = transform ? transform->GetParent().value_or(entt::null) : entt::null;
+      const auto* origin = registry.valid(transformEntity)
+          ? registry.try_get<XROriginComponent>(transformEntity) : nullptr;
+      if (origin && registry.all_of<Transform>(transformEntity) && !registry.all_of<XROriginComponent>(entity.ID()))
+      {
+        const auto* graph = GetView<GraphView>(route.m_output);
+        const auto expected = graph ? graph->XRSource() : route.m_output;
+        if (origin->xrView && origin->xrView != expected)
+          throw std::invalid_argument("XR output must match the camera origin's XR view");
+        xr = GetView<XRView>(origin->xrView);
+        if (xr && building)
+          route.m_compiledXRSource = origin->xrView;
+        else if (xr && route.m_compiledXRSource != origin->xrView)
+        {
+          route.m_dirty = true;
+          continue;
+        }
+      }
+      if (!xr)
+      {
+        if (!frame->views.empty())
+          route.m_dirty = true;
+        continue;
+      }
+    }
+
+    Transform pose;
+    pose.SetMatrix(SceneWorldMatrix(registry, transformEntity));
+    const auto world = glm::translate(Mat4(1), pose.GetPos()) * glm::mat4_cast(glm::normalize(pose.GetRot()));
+    const auto inverse = glm::inverse(world);
+    if (xr)
+    {
+      auto& camera = entity.Get<XRCameraComponent>();
+      std::erase_if(camera.m_views, [](const auto& entry) { return entry.second.expired(); });
+      camera.m_views.insert_or_assign(route.m_bindingId, frame);
       const auto targets = xr->Targets();
       const auto eyes = xr->Views();
       if (building)
       {
         for (std::size_t i = 0; i < targets.size(); ++i)
-          frame->views.push_back({.id = (binding.id << 32) | (i + 1), .resolution = {targets[i].width, targets[i].height}});
+          frame->views.push_back({.id = (route.m_bindingId << 32) | (i + 1), .resolution = {targets[i].width, targets[i].height}});
       }
       const auto sameLayout = targets.size() == frame->views.size() &&
           std::equal(targets.begin(), targets.end(), frame->views.begin(),
@@ -153,47 +157,39 @@ void Renderer::RefreshCameras(bool building)
                 return view.resolution == UVec2(target.width, target.height);
               });
       if (!sameLayout)
-        binding.route->m_dirty = true;
+        route.m_dirty = true;
       if (sameLayout && eyes.size() == frame->views.size() && !eyes.empty())
       {
-        const auto near = std::visit([](const auto& projection) {
-          return std::max(projection.znear, 0.001f);
-        }, camera.projection);
-        const auto far = std::visit([](const auto& projection) -> std::optional<float> {
-          if constexpr (std::is_same_v<std::decay_t<decltype(projection)>, CameraAsset::Perspective>)
-            return projection.zfar;
-          else
-            return projection.zfar;
-        }, camera.projection);
         frame->active = true;
         for (std::size_t i = 0; i < eyes.size(); ++i)
         {
           auto& view = frame->views[i];
           const auto& eye = eyes[i].projection;
           view.view = eye.GetViewMatrix() * inverse;
-          view.projection = eye.GetProjectionMatrix(near, far.value_or(near * 2.0f));
-          if (!far)
-          {
-            view.projection[2][2] = -1.0f;
-            view.projection[3][2] = -near;
-          }
+          view.projection = eye.GetProjectionMatrix(camera.nearPlane, camera.farPlane);
           view.cameraPosition = Vec3(world * Vec4(eye.pose.position, 1));
         }
       }
     }
     else
     {
-      auto size = binding.extent;
-      if (auto* window = dynamic_cast<WindowView*>(output))
+      auto& camera = entity.Get<CameraComponent>();
+      std::erase_if(camera.m_views, [](const auto& entry) { return entry.second.expired(); });
+      camera.m_views.insert_or_assign(route.m_bindingId, frame);
+      UVec2 size{};
+      if (const auto* window = GetView<WindowView>(route.m_output))
       {
         const auto framebuffer = window->GetWindow()->GetFramebufferSize();
         size = {framebuffer.width, framebuffer.height};
       }
+      else if (const auto* graph = GetView<GraphView>(route.m_output); graph && !graph->XRSource())
+        size = graph->Extent();
+      else
+        throw std::invalid_argument("Regular camera requires a live window or mono graph output");
       if (building && size.x && size.y)
-        frame->views.push_back({.id = (binding.id << 32) | 1, .resolution = size});
-      if (!building && size.x && size.y &&
-          (frame->views.empty() || size != frame->views.front().resolution))
-        binding.route->m_dirty = true;
+        frame->views.push_back({.id = (route.m_bindingId << 32) | 1, .resolution = size});
+      if (!building && (frame->views.empty() ? bool(size.x && size.y) : size != frame->views.front().resolution))
+        route.m_dirty = true;
       if (frame->views.size() == 1 && size == frame->views.front().resolution)
       {
         auto& view = frame->views.front();
@@ -224,8 +220,6 @@ void Renderer::RefreshCameras(bool building)
         frame->active = true;
       }
     }
-    std::erase_if(camera.m_views, [](const auto& entry) { return entry.second.expired(); });
-    camera.m_views.insert_or_assign(binding.id, frame);
   }
 }
 
@@ -236,30 +230,43 @@ struct SceneProvidersInGraph
   std::vector<std::shared_ptr<ISceneProvider>> providers;
 };
 
-void PresentCamera(TechniqueBuildContext& context, const GraphOutputView& route,
+void RouteColor(TechniqueBuildContext& context, const RenderFeatureView& route,
                    std::span<const RenderGraphResource> targets)
 {
-  const auto output = route.GetResult().outputs.find(0);
+  const auto output = route.GetResult().outputs.find(RenderFeatureResult::ColorOutput);
   if (output == route.GetResult().outputs.end())
     return;
   const auto& images = output->second;
-  if (images.size() != targets.size())
+  if (images.empty())
     return;
+  if (images.size() != targets.size())
+    throw std::invalid_argument("Render feature output count does not match presentation destination");
 
   struct Pass
   {
     RenderGraphResource source, destination;
-    UVec2 extent;
+    BlitRegion region;
   };
-  for (std::size_t i = 0; i < images.size(); ++i)
+  const auto frame = route.CameraViews();
+  for (std::size_t i = 0; i < targets.size(); ++i)
   {
-    const auto& image = images[i];
+    const auto id = frame->views.at(i).id;
+    const auto color = std::ranges::find(images, id, &RenderOutputTarget::view);
+    if (color == images.end() || std::ranges::count(images, id, &RenderOutputTarget::view) != 1)
+      throw std::invalid_argument("Each presentation target requires exactly one matching feature color image");
+    const auto& image = *color;
     context.graph.AddPass<Pass>("Present camera",
         [&](RenderGraph::Builder& builder, Pass& pass)
         {
           pass.source = builder.Read(image.image);
           pass.destination = builder.Write(targets[i]);
-          pass.extent = {image.viewport.width, image.viewport.height};
+          pass.region = {
+              .srcSubresource = {.mipLevel = image.mipLevel, .baseArrayLayer = image.arrayLayer},
+              .srcOffsets = {UVec3(image.viewport.x, image.viewport.y, 0),
+                             UVec3(image.viewport.x + image.viewport.width,
+                                   image.viewport.y + image.viewport.height, 1)},
+              .dstOffsets = {UVec3(0), UVec3(frame->views[i].resolution, 1)}};
+
           builder.SetSideEffect();
         },
         [frame = route.CameraViews()](const Pass& pass, FrameGraphPassResources& resources,
@@ -274,22 +281,37 @@ void PresentCamera(TechniqueBuildContext& context, const GraphOutputView& route,
           auto& commands = *execute.commandList;
           TransitionImage(commands, source.handle, source.layout, ImageLayout::TransferSource, source.subresource);
           TransitionImage(commands, destination.currentImage, destination.layout, ImageLayout::TransferDestination);
-          commands.BlitImage(source.handle, destination.currentImage,
-              {.srcOffsets = {UVec3(0), UVec3(pass.extent, 1)},
-               .dstOffsets = {UVec3(0), UVec3(pass.extent, 1)}}, ImageFilter::Nearest);
+          commands.BlitImage(source.handle, destination.currentImage, pass.region, ImageFilter::Nearest);
         });
   }
 }
 }
 
+void Renderer::RouteOutput(TechniqueBuildContext& context, RenderFeatureView& view)
+{
+  if (auto* graph = GetView<GraphView>(view.m_output))
+    graph->m_result = view.GetResult();
+  else if (const auto* window = GetView<WindowView>(view.m_output))
+  {
+    const auto target = window->GetAcquiredImageAsRGResource();
+    if (target != kInvalidGraphResource)
+      RouteColor(context, view, std::span(&target, 1));
+  }
+  else if (const auto* xr = GetView<XRView>(view.m_output))
+    RouteColor(context, view, xr->TargetResources());
+  else
+    throw std::invalid_argument("Render feature output has been destroyed");
+}
+
 bool Renderer::NeedsRebuild() const noexcept
 {
-  return std::ranges::any_of(m_views, [](const auto& view) { return view->NeedsRebuild(); });
+  return m_graphDirty || std::ranges::any_of(m_views, [](const auto& view) { return view->NeedsRebuild(); });
 }
 
 void Renderer::BuildGraph(TechniqueBuildContext& context)
 {
-  m_composer = &context.renderer;
+  if (&context.renderer != m_composer)
+    throw std::logic_error("Renderer must be registered with its owning Composer");
   for (auto& route : m_views)
     route->m_frame.reset();
   RefreshCameras(true);
@@ -307,47 +329,110 @@ void Renderer::BuildGraph(TechniqueBuildContext& context)
     }
   }
   for (const auto& view : m_views)
-    view->BuildGraph(context, m_provider);
-  for (const auto& binding : m_bindings)
   {
-    if (!binding.present)
-      continue;
-    if (const auto* window = context.renderer.GetView<WindowView>(binding.output))
-    {
-      const auto target = window->GetAcquiredImageAsRGResource();
-      if (target != kInvalidGraphResource)
-        PresentCamera(context, *binding.route, std::span(&target, 1));
-    }
-    else if (const auto* xr = context.renderer.GetView<XRView>(binding.output))
-      PresentCamera(context, *binding.route, xr->TargetResources());
+    view->BuildGraph(context, m_provider);
+    RouteOutput(context, *view);
   }
+  m_graphDirty = false;
+
 }
 
 void Renderer::PrepareFrame()
 {
-  if (m_frameUpdate)
-    m_frameUpdate();
   RefreshCameras(false);
   if (m_provider)
     m_provider->PrepareFrame();
 }
 
-GraphOutputView& Renderer::CreateGraphOutputView()
+RenderViewHandle Renderer::CreateWindowView(const RenderWindowDesc& desc, SwapchainConfig config)
 {
-  return *m_views.emplace_back(std::make_unique<RenderFeatureView>());
+  return CreateOutputView<WindowView>(desc, config);
+}
+
+RenderViewHandle Renderer::CreateXRView(std::unique_ptr<IXRSession> session)
+{
+  return CreateOutputView<XRView>(std::move(session));
+}
+
+RenderViewHandle Renderer::CreateGraphView(UVec2 extent)
+{
+  return CreateOutputView<GraphView>(extent);
+}
+
+RenderViewHandle Renderer::CreateXRGraphView(RenderViewHandle xrSource)
+{
+  if (!GetView<XRView>(xrSource))
+    throw std::invalid_argument("XR graph output requires a live XR view");
+  return CreateOutputView<GraphView>(xrSource);
+}
+
+bool Renderer::DestroyView(RenderViewHandle output)
+{
+  for (const auto& view : m_views)
+    if (view->m_output == output)
+      throw std::logic_error("Remove the render feature view before destroying its output");
+  if (!m_composer->DestroyView(output))
+    return false;
+  m_graphDirty = true;
+  return true;
+}
+
+RenderFeatureView& Renderer::CreateView(RenderViewHandle output)
+{
+  if (!GetView<WindowView>(output) && !GetView<XRView>(output) && !GetView<GraphView>(output))
+    throw std::invalid_argument("Expected a live window, XR or graph view output");
+  if (std::ranges::any_of(m_views, [&](const auto& view) { return view->m_output == output; }))
+    throw std::invalid_argument("Output already has a render feature view; compose separate graph views instead");
+  auto view = std::unique_ptr<RenderFeatureView>(new RenderFeatureView(output));
+  return *m_views.emplace_back(std::move(view));
+}
+
+bool Renderer::RemovePostTechnique(RenderTechniqueHandle handle)
+{
+  if (m_composer->GetTechnique(handle) == this || !m_composer->RemoveTechnique(handle))
+    return false;
+  m_graphDirty = true;
+  return true;
+}
+
+void Renderer::Compile()
+{
+  m_graphDirty = true;
+  try
+  {
+    m_composer->Compile();
+  }
+  catch (...)
+  {
+    m_graphDirty = true;
+    throw;
+  }
+}
+
+void Renderer::Render()
+{
+  if (!NeedsRebuild())
+    RefreshCameras(false);
+  if (NeedsRebuild())
+    Compile();
+  m_composer->Render();
+}
+
+void Renderer::ClearGraph()
+{
+  m_composer->GetRenderGraph().Clear();
+  m_graphDirty = true;
 }
 
 bool Renderer::RemoveView(RenderFeatureView& view)
 {
-  std::erase_if(m_bindings, [&](Binding& binding) {
-    if (binding.route != &view)
-      return false;
-    if (binding.camera.Has<CameraComponent>())
-      binding.camera.Get<CameraComponent>().m_views.erase(binding.id);
-    if (view.m_frame)
-      view.m_frame->active = false;
-    return true;
-  });
-  return std::erase_if(m_views, [&](const auto& candidate) { return candidate.get() == &view; }) != 0;
+  if (!Owns(view))
+    return false;
+  UnbindCamera(view);
+  if (auto* graph = GetView<GraphView>(view.m_output))
+    graph->m_result = {};
+  m_graphDirty = true;
+  std::erase_if(m_views, [&](const auto& candidate) { return candidate.get() == &view; });
+  return true;
 }
 }

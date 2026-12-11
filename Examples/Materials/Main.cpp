@@ -127,7 +127,7 @@ class MaterialsExample final : public IApplicationExtended
 public:
   void OnStartExtended() override
   {
-    auto& composer = GetComposer();
+    auto& composer = GetRenderer();
     const auto handle = composer.CreateWindowView({
         .title = "Lighthouse Materials | Lambert, Phong, Cook–Torrance",
         .width = 1200, .height = 780});
@@ -141,12 +141,14 @@ public:
     m_camera.Add<CameraComponent>();
     PositionCamera(m_camera, m_resolution.x, m_resolution.y);
     GetRenderer().SetSceneProvider(std::make_shared<BasicSceneProvider>(std::move(scene)));
-    GetRenderer().BindCamera(m_camera, handle).SetRenderFeature<ForwardRenderFeature>();
+    auto& view = GetRenderer().CreateView(handle);
+    view.SetRenderFeature<ForwardRenderFeature>();
+    GetRenderer().BindCamera(m_camera, view);
 
     composer.Compile();
   }
 
-  void OnUpdate(float) override
+  void OnUpdateExtended(float) override
   {
     const auto size = m_window->GetWindow()->GetFramebufferSize();
     if (size.width == 0 || size.height == 0)
@@ -155,9 +157,8 @@ public:
     {
       m_resolution = {size.width, size.height};
       PositionCamera(m_camera, m_resolution.x, m_resolution.y);
-      GetComposer().Compile();
     }
-    GetComposer().Render();
+    GetRenderer().Render();
   }
 
 private:

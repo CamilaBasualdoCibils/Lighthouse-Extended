@@ -18,6 +18,11 @@ endif()
 if(TARGET Lighthouse::OpenGLBackend OR TARGET Lighthouse::VulkanBackend)
     add_executable(LighthouseExtendedGraphMaterialDrawTests GraphMaterialDrawTests.cpp)
     target_link_libraries(LighthouseExtendedGraphMaterialDrawTests PRIVATE Lighthouse::Extended)
+    if(TARGET Lighthouse::GLFWBackend)
+        find_package(glfw3 CONFIG REQUIRED)
+        target_link_libraries(LighthouseExtendedGraphMaterialDrawTests PRIVATE glfw)
+        target_compile_definitions(LighthouseExtendedGraphMaterialDrawTests PRIVATE LIGHTHOUSE_TEST_GLFW)
+    endif()
     target_compile_definitions(LighthouseExtendedGraphMaterialDrawTests PRIVATE
         LIGHTHOUSE_MATERIALS_ASSETS="${PROJECT_SOURCE_DIR}/Examples/Materials/Assets"
         LIGHTHOUSE_FILE_TEXTURE_FIXTURE="${PROJECT_SOURCE_DIR}/tests/Fixtures/Decoder.png")
@@ -34,6 +39,10 @@ if(TARGET Lighthouse::OpenGLBackend OR TARGET Lighthouse::VulkanBackend)
                     COMMAND LighthouseExtendedGraphMaterialDrawTests Vulkan)
                 add_test(NAME LighthouseExtendedForwardDrawVulkan
                     COMMAND LighthouseExtendedGraphMaterialDrawTests Vulkan Forward)
+                add_test(NAME LighthouseExtendedDeferredDrawVulkan
+                    COMMAND LighthouseExtendedGraphMaterialDrawTests Vulkan Deferred)
+                add_test(NAME LighthouseExtendedTrackingSystems
+                    COMMAND LighthouseExtendedGraphMaterialDrawTests Vulkan TrackingSystems)
                 add_test(NAME LighthouseExtendedCameraBindings
                     COMMAND LighthouseExtendedGraphMaterialDrawTests Vulkan CameraBindings)
                 add_test(NAME LighthouseExtendedProviderUploads

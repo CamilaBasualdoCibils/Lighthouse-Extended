@@ -16,6 +16,7 @@ struct RenderFeatureBuildContext
 };
 struct RenderFeatureResult
 {
+  static constexpr std::uint32_t ColorOutput = 0;
   std::unordered_map<std::uint32_t, std::vector<RenderOutputTarget>> outputs;
 };
 class IRenderFeature

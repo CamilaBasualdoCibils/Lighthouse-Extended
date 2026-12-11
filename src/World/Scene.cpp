@@ -1,3 +1,6 @@
+#include <Lighthouse/Extended/World/Entity/XROriginComponent.hpp>
+#include <Lighthouse/Extended/World/Entity/XRControllerComponent.hpp>
+#include <Lighthouse/Extended/World/Entity/XRCameraComponent.hpp>
 #include <Lighthouse/Extended/World/Scene.hpp>
 #include <Lighthouse/Extended/Resources/Resource.hpp>
 #include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
@@ -59,6 +62,9 @@ SceneImportResult Scene::Import(const Scene& source, const SceneImportOptions& o
     RegisterSceneImportComponent<Transform>();
     RegisterSceneImportComponent<MeshRender>();
     RegisterSceneImportComponent<CameraComponent>();
+    RegisterSceneImportComponent<XROriginComponent>();
+    RegisterSceneImportComponent<XRControllerComponent>();
+    RegisterSceneImportComponent<XRCameraComponent>();
     RegisterSceneImportComponent<Light>();
 
     const auto& sourceEntities = *sourceRegistry.storage<EntityID>();

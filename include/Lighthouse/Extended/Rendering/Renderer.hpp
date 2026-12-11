@@ -1,13 +1,14 @@
 #pragma once
 
 #include "Feature/IRenderFeature.hpp"
-#include <functional>
-#include <Lighthouse/Engine/Rendering/RenderTechnique.hpp>
+#include "GraphView.hpp"
+#include <Lighthouse/Engine/Rendering/RenderGraphComposer.hpp>
+#include <Lighthouse/Engine/Rendering/XRView.hpp>
 
 
 namespace Lighthouse
 {
-class GraphOutputView
+class RenderFeatureView
 {
 public:
   template <class T, class... Args>
@@ -28,50 +29,70 @@ public:
 
 private:
   friend class Renderer;
+  explicit RenderFeatureView(RenderViewHandle output) : m_output(output) {}
   void BuildGraph(TechniqueBuildContext&, const std::shared_ptr<ISceneProvider>&);
 
+  Entity m_camera;
+  RenderViewID m_bindingId{};
+  RenderViewHandle m_output;
+  RenderViewHandle m_compiledXRSource{};
   std::unique_ptr<IRenderFeature> m_feature;
   std::shared_ptr<PreparedCameraViews> m_frame;
   RenderFeatureResult m_result;
   bool m_dirty{true};
 };
 
-using RenderFeatureView = GraphOutputView;
-
 class Renderer final : public IRenderTechnique
 {
 public:
+  explicit Renderer(RenderGraphComposer& composer) : m_composer(&composer) {}
+  RenderViewHandle CreateWindowView(const RenderWindowDesc& desc = {}, SwapchainConfig config = {});
+  RenderViewHandle CreateXRView(std::unique_ptr<IXRSession> session);
+  RenderViewHandle CreateGraphView(UVec2 extent);
+  RenderViewHandle CreateXRGraphView(RenderViewHandle xrSource);
+  template <std::derived_from<IRenderView> T, class... Args>
+  RenderViewHandle CreateOutputView(Args&&... args)
+  {
+    auto handle = m_composer->CreateView<T>(std::forward<Args>(args)...);
+    m_graphDirty = true;
+    return handle;
+  }
+  template <std::derived_from<IRenderView> T = IRenderView>
+  T* GetView(RenderViewHandle handle) const noexcept { return m_composer->GetView<T>(handle); }
+  bool DestroyView(RenderViewHandle handle);
+
+  template <std::derived_from<IRenderTechnique> T, class... Args>
+  TechniqueRef<T> AddPostTechnique(Args&&... args)
+  {
+    auto ref = m_composer->AddTechnique<T>(std::forward<Args>(args)...);
+    m_graphDirty = true;
+    return ref;
+  }
+  template <class T>
+  T* GetPostTechnique(TechniqueRef<T> ref) const noexcept { return m_composer->GetTechnique(ref); }
+  bool RemovePostTechnique(RenderTechniqueHandle);
+  IRenderDevice* GetRenderDevice() const noexcept { return m_composer->GetRenderDevice(); }
+  void Compile();
+  void Render();
+  void ClearGraph();
+
   void BuildGraph(TechniqueBuildContext& context) override;
   void PrepareFrame() override;
-  GraphOutputView& CreateGraphOutputView();
-  RenderFeatureView& CreateView() { return CreateGraphOutputView(); }
+  RenderFeatureView& CreateView(RenderViewHandle output);
   bool RemoveView(RenderFeatureView& view);
-  void SetFrameUpdate(std::function<void()> update) { m_frameUpdate = std::move(update); }
   void SetSceneProvider(std::shared_ptr<ISceneProvider> provider);
-  // Create a route that presents the feature color output directly.
-  GraphOutputView& BindCamera(Entity camera, RenderViewHandle output);
-  // Bind an existing route for custom composition, or render to an offscreen extent.
-  void BindCamera(Entity camera, RenderViewHandle output, GraphOutputView& route);
-  void BindCamera(Entity camera, UVec2 extent, GraphOutputView& route);
+  void BindCamera(Entity camera, RenderFeatureView& view);
+  void UnbindCamera(RenderFeatureView& view);
   bool NeedsRebuild() const noexcept;
-  bool UnbindCamera(const Entity& camera, RenderViewHandle output);
 
 private:
-  struct Binding
-  {
-    Entity camera;
-    RenderViewHandle output;
-    GraphOutputView* route;
-    RenderViewID id;
-    UVec2 extent{};
-    bool present{};
-  };
-  void SetBinding(Entity, RenderViewHandle, GraphOutputView&, UVec2 extent = {});
+  bool Owns(const RenderFeatureView&) const noexcept;
   void RefreshCameras(bool building);
+  void RouteOutput(TechniqueBuildContext&, RenderFeatureView&);
   std::shared_ptr<ISceneProvider> m_provider;
-  std::function<void()> m_frameUpdate;
-  RenderGraphComposer* m_composer{};
-  std::vector<Binding> m_bindings;
+  friend class XRSystem;
+  RenderGraphComposer* m_composer;
+  bool m_graphDirty{true};
   std::vector<std::unique_ptr<RenderFeatureView>> m_views;
 };
 } // namespace Lighthouse

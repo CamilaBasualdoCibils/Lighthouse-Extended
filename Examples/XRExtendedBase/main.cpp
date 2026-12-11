@@ -1,3 +1,7 @@
+#include <Lighthouse/Extended/World/Systems/XRSystem.hpp>
+#include <Lighthouse/Extended/World/Entity/XROriginComponent.hpp>
+#include <Lighthouse/Extended/World/Entity/XRControllerComponent.hpp>
+#include <Lighthouse/Extended/World/Entity/XRCameraComponent.hpp>
 #include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Scene/BasicSceneProvider.hpp>
 #include <Lighthouse/Backends/IO/GLFW/GLFWBackend.hpp>
@@ -33,7 +37,6 @@ class XRExtendedBase final : public IApplicationExtended
   {
     auto& backend = GetIOSystem().GetBackend<OpenXRBackend>();
     std::shared_ptr<IXRDisplayDevice> display;
-    std::shared_ptr<IInputDevice> leftHand;
     for (const auto& info : backend.EnumerateDevices())
     {
       auto device = backend.OpenDevice(info.id);
@@ -43,8 +46,6 @@ class XRExtendedBase final : public IApplicationExtended
         std::cout << "  " << control.name << '\n';
       if (auto xrDisplay = std::dynamic_pointer_cast<IXRDisplayDevice>(device))
         display = xrDisplay;
-      if (settings.role == "left_hand")
-        leftHand = device;
       devices.push_back(std::move(device));
     }
 
@@ -59,63 +60,59 @@ class XRExtendedBase final : public IApplicationExtended
               << "\nMax swapchain: " << system.maxSwapchainWidth << 'x' << system.maxSwapchainHeight
               << "\nMax layers: " << system.maxLayerCount << '\n';
 
-    auto& composer = GetComposer();
+    auto& composer = GetRenderer();
     auto session = display->CreateSession(*composer.GetRenderDevice());
     for (const auto& target : session->Targets())
       std::cout << "XR target: " << target.width << 'x' << target.height
                 << ", format " << static_cast<int>(target.format) << '\n';
 
-    const auto xrHandle = composer.CreateView<XRView>(std::move(session));
-    auto* xr = composer.GetView<XRView>(xrHandle);
+    const auto xrHandle = composer.CreateXRView(std::move(session));
     const auto window = composer.CreateWindowView({.title = "XRExtendedBase"});
     auto scene = Resource::LoadScene(
         std::filesystem::path(LIGHTHOUSE_XR_EXTENDED_ASSET_ROOT) / "DamagedHelmet.gltf",
         {.materialImporter = SceneMaterialImport::ImportUnlit})
                      .GetDefaultScene();
 
-    auto camera = scene.CreateEntity("XR tracking origin");
-    camera.Add<Transform>();
-    std::get<CameraAsset::Perspective>(camera.Add<CameraComponent>().projection).znear = .05f;
     auto helmet = scene.CreateEntity("Tracked helmet");
-    helmet.Add<Transform>();
+    auto& placement = helmet.Add<Transform>();
+    placement.SetPos({0, .10f, -.08f});
+    placement.SetScale(Vec3(.08f));
     for (auto entity : scene.Registry().view<Transform>())
-      if (entity != camera.ID() && entity != helmet.ID() &&
-          !scene.Registry().get<Transform>(entity).HasParent())
+      if (entity != helmet.ID() && !scene.Registry().get<Transform>(entity).HasParent())
         scene.Registry().get<Transform>(entity).SetParent(helmet.ID());
 
-    GetRenderer().SetSceneProvider(std::make_shared<BasicSceneProvider>(std::move(scene)));
-    GetRenderer().BindCamera(camera, xrHandle).SetRenderFeature<UnlitRenderFeature>();
-    GetRenderer().BindCamera(camera, window).SetRenderFeature<UnlitRenderFeature>();
-    const auto tracking = GetInputSystem().CreateActionSet("Helmet tracking");
-    const auto grip = tracking->AddAction("Left grip", InputActionType::Pose);
-    if (leftHand)
-      grip->Bind(leftHand, InputControl::Pose(XRControl::GripPose));
-    tracking->SetEnabled(true);
+    auto origin = scene.CreateEntity("XR tracking origin");
+    origin.Add<Transform>();
+    origin.Add<XROriginComponent>().xrView = xrHandle;
+    auto camera = scene.CreateEntity("Headset camera");
+    camera.Add<Transform>().SetParent(origin.ID());
+    auto& projection = camera.Add<XRCameraComponent>();
+    projection.nearPlane = .05f;
+    projection.farPlane = 100.f;
+    auto controller = scene.CreateEntity("Left grip");
+    controller.Add<Transform>().SetParent(origin.ID());
+    controller.Add<XRControllerComponent>();
+    placement.SetParent(controller.ID());
+    auto windowCamera = scene.CreateEntity("Window camera");
+    windowCamera.Add<Transform>().SetPos({0, 0, 1});
+    windowCamera.Add<CameraComponent>();
 
-    GetRenderer().SetFrameUpdate([this, xr, grip, helmet]() mutable
-    {
-      if (xr->Views().empty())
-        return;
-      GetInputSystem().Update();
-      const auto& pose = grip->GetPose();
-      const bool valid = pose.positionValid && pose.orientationValid &&
-                         pose.timestamp == xr->PredictedDisplayTime() &&
-                         pose.space == xr->ReferenceSpace();
-      helmet.Get<Transform>().SetMatrix(valid ?
-          glm::translate(Mat4(1), pose.position) * glm::mat4_cast(pose.orientation) *
-          glm::translate(Mat4(1), Vec3(0, 0.10f, -0.08f)) * glm::scale(Mat4(1), Vec3(0.08f)) :
-          glm::translate(Mat4(1), Vec3(0, 0, 1000)));
-    });
+    GetSystem<XRSystem>()->AddScene(scene);
+    GetRenderer().SetSceneProvider(std::make_shared<BasicSceneProvider>(scene));
+    auto& headsetView = GetRenderer().CreateView(xrHandle);
+    headsetView.SetRenderFeature<UnlitRenderFeature>();
+    GetRenderer().BindCamera(camera, headsetView);
+    auto& windowView = GetRenderer().CreateView(window);
+    windowView.SetRenderFeature<UnlitRenderFeature>();
+    GetRenderer().BindCamera(windowCamera, windowView);
 
     composer.Compile();
   }
 
 public:
-  void OnUpdate(float) override
+  void OnUpdateExtended(float) override
   {
-    if (GetRenderer().NeedsRebuild())
-      GetComposer().Compile();
-    GetComposer().Render();
+    GetRenderer().Render();
   }
 };
 } // namespace

@@ -1,3 +1,14 @@
+#include "../Examples/SplitScreen/SplitScreenTechnique.hpp"
+#ifdef LIGHTHOUSE_TEST_GLFW
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+#endif
+#include <Lighthouse/Extended/Core/ApplicationExtended.hpp>
+#include <Lighthouse/Extended/World/Systems/XRSystem.hpp>
+#include <Lighthouse/Extended/World/Entity/XRControllerComponent.hpp>
+#include <Lighthouse/Extended/World/Entity/XRCameraComponent.hpp>
+#include <Lighthouse/Extended/World/Entity/XROriginComponent.hpp>
+#include <Lighthouse/Extended/Rendering/Feature/Deferred/DeferredRenderFeature.hpp>
 #include <Lighthouse/Engine/Rendering/XRView.hpp>
 #include <Lighthouse/Engine/Window/WindowManager.hpp>
 #include <Lighthouse/Engine/Rendering/RenderGraphComposer.hpp>
@@ -193,6 +204,14 @@ public:
     }
   }
 
+  std::optional<InputPose> TrackingPose(XRControl control, std::uint32_t hand) const override
+  {
+    if (!active)
+      return {};
+    return InputPose{.position = trackingOffset + Vec3(float(hand), float(control == XRControl::AimPose), 1),
+        .orientation = glm::angleAxis(.3f, Vec3(0, 1, 0)), .positionValid = true, .orientationValid = true};
+  }
+
   std::span<const XRProjectionTarget> Targets() const noexcept override { return targets; }
   std::span<const XRProjectionView> Views() const noexcept override
   {
@@ -206,17 +225,121 @@ public:
     active = tracking;
     if (active)
       for (auto& view : views)
-        view.image.layout = device->GetImageLayout(view.image.image);
+        if (view.image.image)
+          view.image.layout = device->GetImageLayout(view.image.image);
   }
   void EndFrame(bool) override { active = false; }
 
   std::array<XRProjectionTarget, 3> targets;
   std::array<XRProjectionView, 3> views;
+  Vec3 trackingOffset{0};
   bool tracking{true};
   bool active{};
 
 private:
   IRenderDevice* device{};
+};
+
+struct LifecycleLog
+{
+  std::vector<int> calls;
+};
+
+template<int ID>
+class ProbeSystem final : public IApplicationSystem
+{
+public:
+  explicit ProbeSystem(std::shared_ptr<LifecycleLog> log) : m_log(std::move(log)) {}
+  void Initialize(IApplicationExtended&) override { m_log->calls.push_back(ID); }
+  void Update(float) override { m_log->calls.push_back(ID + 10); }
+  void Shutdown() noexcept override { m_log->calls.push_back(ID + 20); }
+private:
+  std::shared_ptr<LifecycleLog> m_log;
+};
+
+class TrackingApplication final : public IApplicationExtended
+{
+public:
+  static inline auto log = std::make_shared<LifecycleLog>();
+  bool ShouldClose() const override { return step == 4; }
+
+private:
+  Scene scene{"XR tracking integrity"};
+  Entity origin, headset, rightAim, attachment, invalid;
+  TestXRSession* first{};
+  RenderViewHandle replacement;
+  int step{};
+
+  void OnStartExtended() override
+  {
+    auto& composer = GetRenderer();
+    auto session = std::make_unique<TestXRSession>();
+    first = session.get();
+    first->trackingOffset = {0, 3, 0};
+    origin = scene.CreateEntity("Origin");
+    origin.Add<XROriginComponent>().xrView = composer.CreateXRView(std::move(session));
+    auto& originTransform = origin.Add<Transform>();
+    originTransform.SetPos({10, 2, 3});
+    originTransform.SetRot(glm::angleAxis(.7f, Vec3(0, 1, 0)));
+    auto second = std::make_unique<TestXRSession>();
+    second->trackingOffset = {0, 6, 0};
+    replacement = composer.CreateXRView(std::move(second));
+
+    headset = scene.CreateEntity("Headset");
+    headset.Add<Transform>().SetParent(origin.ID());
+    headset.Add<XRCameraComponent>();
+    rightAim = scene.CreateEntity("Right aim");
+    rightAim.Add<Transform>().SetParent(origin.ID());
+    auto& controller = rightAim.Add<XRControllerComponent>();
+    controller.hand = XRHand::Right;
+    controller.poseType = XRPoseType::Aim;
+    attachment = scene.CreateEntity("Controller attachment");
+    attachment.Add<Transform>().SetParent(rightAim.ID());
+    attachment.Get<Transform>().SetPos({0, 0, .2f});
+    invalid = scene.CreateEntity("Missing origin");
+    invalid.Add<XRCameraComponent>();
+    invalid.Add<Transform>().SetPos({20, 21, 22});
+
+    auto* xr = GetSystem<XRSystem>();
+    Check(xr != nullptr, "Application did not register XRSystem");
+    xr->AddScene(scene);
+    RegisterSystem<ProbeSystem<1>>(log);
+    RegisterSystem<ProbeSystem<2>>(log);
+    Check(GetSystem<ProbeSystem<2>>() != nullptr, "Registered application system was unavailable");
+  }
+
+  void OnUpdateExtended(float) override
+  {
+    Check(log->calls.back() == 12, "Systems did not run before gameplay");
+    Check(invalid.Get<Transform>().GetPos() == Vec3(20, 21, 22), "Invalid hierarchy changed tracking transform");
+    const auto head = headset.Get<Transform>().GetPos();
+    const auto aim = rightAim.Get<Transform>().GetPos();
+    if (step == 0)
+    {
+      Check(head == Vec3(0, 3, 1) && aim == Vec3(1, 4, 1), "System did not apply head and right aim poses");
+      const auto expected = origin.Get<Transform>().GetMatrix() * rightAim.Get<Transform>().GetMatrix() *
+                            attachment.Get<Transform>().GetMatrix();
+      const auto actual = SceneWorldMatrix(scene.Registry(), attachment.ID());
+      for (int column = 0; column < 4; ++column)
+        Check(glm::length(actual[column] - expected[column]) < .00001f, "Attachment did not inherit tracking");
+      const auto handle = origin.Get<XROriginComponent>().xrView;
+      Check(GetRenderer().GetView<XRView>(handle)->HasOpenFrame(), "Gameplay ran outside the acquired XR frame");
+      first->tracking = false;
+    }
+    else if (step == 1)
+    {
+      Check(head == Vec3(0, 3, 1) && aim == Vec3(1, 4, 1), "Tracking loss overwrote a transform");
+      origin.Get<XROriginComponent>().xrView = replacement;
+    }
+    else if (step == 2)
+    {
+      Check(head == Vec3(0, 6, 1) && aim == Vec3(1, 7, 1), "Tracking stayed bound to the previous XR view");
+      rightAim.Get<Transform>().SetParent(headset.ID());
+    }
+    else
+      Check(aim == Vec3(1, 7, 1), "Invalid reparenting overwrote the tracked pose");
+    ++step;
+  }
 };
 
 class CameraProbeProvider final : public BasicSceneProvider
@@ -235,34 +358,48 @@ void RunCameraBindings(std::unique_ptr<IRenderDevice> device, bool useWindow)
   auto* xr = session.get();
   const auto output = composer.CreateView<XRView>(std::move(session));
   Scene scene("Camera bindings");
+  auto originEntity = scene.CreateEntity("Tracking origin");
+  originEntity.Add<XROriginComponent>().xrView = output;
+  originEntity.Add<Transform>();
+  auto headset = scene.CreateEntity("Headset");
+  headset.Add<Transform>().SetParent(originEntity.ID());
+  headset.Get<Transform>().SetPos({99, 99, 99});
+  auto& headsetProjection = headset.Add<XRCameraComponent>();
+  headsetProjection.nearPlane = .2f;
+  headsetProjection.farPlane = 100.f;
   auto camera = TestCamera(scene);
-  auto second = TestCamera(scene);
-  TestCamera(scene); // An unbound camera stays in the scene.
   camera.Get<CameraComponent>().projection = CameraAsset::Perspective{
       .yfov = glm::radians(60.0f), .zfar = 100, .znear = .2f};
+  auto second = TestCamera(scene);
 
   auto provider = std::make_shared<CameraProbeProvider>(scene);
-  auto& renderer = *composer.GetTechnique(composer.AddTechnique<Renderer>());
+  auto& renderer = *composer.GetTechnique(composer.AddTechnique<Renderer>(composer));
   renderer.SetSceneProvider(provider);
-  auto& xrRoute = renderer.BindCamera(camera, output);
+  auto& xrRoute = renderer.CreateView(output);
   xrRoute.SetRenderFeature<UnlitRenderFeature>();
-  auto& mirror = useWindow
-      ? renderer.BindCamera(camera, composer.CreateWindowView({
-            .title = "Lighthouse camera test", .width = 128, .height = 64, .visible = false}))
-      : renderer.CreateGraphOutputView();
-  auto& secondRoute = renderer.CreateGraphOutputView();
-  if (useWindow)
-    mirror.SetRenderFeature<UnlitRenderFeature>();
-  else
-    renderer.BindCamera(camera, UVec2(128, 64), mirror);
-  renderer.BindCamera(second, UVec2(64), secondRoute);
-  composer.Compile();
+  renderer.BindCamera(headset, xrRoute);
+  const auto mirrorOutput = useWindow
+      ? renderer.CreateWindowView({.title = "Lighthouse camera test", .width = 128,
+                                   .height = 64, .visible = false})
+      : renderer.CreateGraphView(UVec2(128, 64));
+  auto& mirror = renderer.CreateView(mirrorOutput);
+  auto& secondRoute = renderer.CreateView(renderer.CreateGraphView(UVec2(64)));
+  mirror.SetRenderFeature<UnlitRenderFeature>();
+  renderer.BindCamera(camera, mirror);
+  renderer.BindCamera(camera, secondRoute);
+  bool rejected = false;
+  try { renderer.BindCamera(camera, xrRoute); }
+  catch (const std::invalid_argument&) { rejected = true; }
+  Check(rejected, "A regular camera was accepted for an XR output");
+  renderer.Compile();
 
   const Vec3 origin(1, 2, 3);
   const auto orientation = glm::angleAxis(0.2f, Vec3(0, 1, 0));
+  originEntity.Get<Transform>().SetPos(origin);
+  originEntity.Get<Transform>().SetRot(orientation);
   camera.Get<Transform>().SetPos(origin);
   camera.Get<Transform>().SetRot(orientation);
-  composer.Render();
+  renderer.Render();
   Check(composer.GetView<XRView>(output)->LastFrameSubmitted(), "XR did not submit every rendered view");
   const auto tracked = xrRoute.CameraViews();
   const auto flat = mirror.CameraViews();
@@ -285,16 +422,67 @@ void RunCameraBindings(std::unique_ptr<IRenderDevice> device, bool useWindow)
   Check(flat->views.front().cameraPosition == origin &&
         flat->views.front().projection[1][1] == 2 * flat->views.front().projection[0][0],
         "Flat view did not update camera motion and output aspect");
+#ifdef LIGHTHOUSE_TEST_GLFW
+  if (useWindow)
+  {
+    auto* window = renderer.GetView<WindowView>(mirrorOutput)->GetWindow();
+    glfwSetWindowSize(static_cast<GLFWwindow*>(window->NativeHandle()), 160, 80);
+    for (int attempt = 0; attempt < 50 && window->GetFramebufferSize().width == 128; ++attempt)
+    {
+      windows->PollEvents();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto size = window->GetFramebufferSize();
+    Check(size.width != 128 && size.height != 64, "Test window did not resize");
+    renderer.Render();
+    Check(mirror.CameraViews()->views.front().resolution == UVec2(size.width, size.height),
+          "Renderer did not automatically rebuild for the resized window");
+  }
+#endif
   xr->tracking = false;
-  composer.Render();
+  renderer.Render();
   Check(!composer.GetView<XRView>(output)->LastFrameSubmitted() &&
-        !tracked->active && flat->active && provider->CameraCount() == 2,
+        !xrRoute.CameraViews()->active && mirror.CameraViews()->active && provider->CameraCount() == 2,
         "Temporarily unavailable XR tracking affected another output");
-  Check(renderer.UnbindCamera(camera, output), "XR binding was not removed");
-  composer.Render();
+  renderer.UnbindCamera(xrRoute);
+  renderer.BindCamera(second, secondRoute);
+  renderer.Compile();
+  renderer.Render();
   Check(camera.Get<CameraComponent>().EffectiveViews().size() == 1 &&
-        flat->active && secondRoute.CameraViews()->active,
+        mirror.CameraViews()->active && secondRoute.CameraViews()->active &&
+        headset.Get<XRCameraComponent>().EffectiveViews().empty(),
         "Unbinding invalidated an unrelated camera output");
+}
+
+void RunSplitScreen(std::unique_ptr<IRenderDevice> device)
+{
+  WindowManager windows;
+  RenderGraphComposer composer(std::move(device), &windows);
+  auto& renderer = *composer.GetTechnique(composer.AddTechnique<Renderer>(composer));
+  const auto window = renderer.CreateWindowView({.title = "Split screen test", .width = 128,
+                                                  .height = 64, .visible = false});
+  const auto left = renderer.CreateGraphView({64, 64});
+  const auto right = renderer.CreateGraphView({64, 64});
+  Scene scene("Split screen");
+  const auto a = TestCamera(scene);
+  const auto b = TestCamera(scene);
+  renderer.SetSceneProvider(std::make_shared<BasicSceneProvider>(scene));
+  auto& first = renderer.CreateView(left);
+  first.SetRenderFeature<DeferredRenderFeature>();
+  renderer.BindCamera(a, first);
+  auto& second = renderer.CreateView(right);
+  second.SetRenderFeature<ForwardRenderFeature>();
+  renderer.BindCamera(b, second);
+  const auto post = renderer.AddPostTechnique<Examples::SplitScreenTechnique>(renderer, left, right, window);
+  renderer.Render();
+  Check(renderer.GetPostTechnique(post) != nullptr, "Renderer did not expose its post technique");
+  for (const auto output : {left, right})
+  {
+    const auto& color = renderer.GetView<GraphView>(output)->GetResult().outputs.at(RenderFeatureResult::ColorOutput);
+    Check(color.size() == 1 && color.front().image != kInvalidGraphResource,
+          "Graph view did not expose its feature color image");
+  }
+  Check(renderer.RemovePostTechnique(post.handle), "Renderer did not remove its post technique");
 }
 
 void RunProviderUploads(std::unique_ptr<IRenderDevice> device)
@@ -551,24 +739,24 @@ void Run(std::unique_ptr<IRenderDevice> device)
   auto& gpu = *composer.GetRenderDevice();
   auto camera = TestCamera(scene);
   auto provider = std::make_shared<BasicSceneProvider>(scene, materials);
-  const auto technique = composer.AddTechnique<Renderer>();
+  const auto technique = composer.AddTechnique<Renderer>(composer);
   auto& renderer = *composer.GetTechnique(technique);
   renderer.SetSceneProvider(provider);
 
-  auto& view = renderer.CreateGraphOutputView();
-  renderer.BindCamera(camera, UVec2(size), view);
+  auto& view = renderer.CreateView(renderer.CreateGraphView(UVec2(size)));
+  renderer.BindCamera(camera, view);
   view.SetRenderFeature<UnlitRenderFeature>();
 
-  auto& secondUnlit = renderer.CreateGraphOutputView();
-  renderer.BindCamera(camera, UVec2(size), secondUnlit);
+  auto& secondUnlit = renderer.CreateView(renderer.CreateGraphView(UVec2(size)));
+  renderer.BindCamera(camera, secondUnlit);
   secondUnlit.SetRenderFeature<UnlitRenderFeature>();
 
-  auto& wireView = renderer.CreateGraphOutputView();
-  renderer.BindCamera(camera, UVec2(size), wireView);
+  auto& wireView = renderer.CreateView(renderer.CreateGraphView(UVec2(size)));
+  renderer.BindCamera(camera, wireView);
   wireView.SetRenderFeature<WireframeRenderFeature>();
 
-  auto& forwardView = renderer.CreateGraphOutputView();
-  renderer.BindCamera(TestCamera(scene), UVec2(size), forwardView);
+  auto& forwardView = renderer.CreateView(renderer.CreateGraphView(UVec2(size)));
+  renderer.BindCamera(TestCamera(scene), forwardView);
   forwardView.SetRenderFeature<ForwardRenderFeature>();
 
   ImageHandle rendered{}, wireframe{};
@@ -669,14 +857,14 @@ void RunImportedStereo(std::unique_ptr<IRenderDevice> device, const std::filesys
   auto& gpu = *composer.GetRenderDevice();
   auto camera = TestCamera(scene);
   auto provider = std::make_shared<BasicSceneProvider>(scene);
-  const auto rendererHandle = composer.AddTechnique<Renderer>();
+  const auto rendererHandle = composer.AddTechnique<Renderer>(composer);
   auto& renderer = *composer.GetTechnique(rendererHandle);
   renderer.SetSceneProvider(provider);
-  auto& unlit = renderer.CreateGraphOutputView();
-  renderer.BindCamera(camera, UVec2(32), unlit);
+  auto& unlit = renderer.CreateView(renderer.CreateGraphView(UVec2(32)));
+  renderer.BindCamera(camera, unlit);
   unlit.SetRenderFeature<UnlitRenderFeature>();
-  auto& forward = renderer.CreateGraphOutputView();
-  renderer.BindCamera(TestCamera(scene), UVec2(32), forward);
+  auto& forward = renderer.CreateView(renderer.CreateGraphView(UVec2(32)));
+  renderer.BindCamera(TestCamera(scene), forward);
   forward.SetRenderFeature<ForwardRenderFeature>();
   std::uint32_t outputCount = 0;
   composer.AddLambdaTechnique([&](TechniqueBuildContext& context)
@@ -713,7 +901,8 @@ void RunImportedStereo(std::unique_ptr<IRenderDevice> device, const std::filesys
             << statistics.bindlessCapacity.samplers << " sampler slots\n";
 }
 
-void RunForward(std::unique_ptr<IRenderDevice> device)
+template <class Feature>
+void RunLitMaterials(std::unique_ptr<IRenderDevice> device)
 {
   const auto paint = [](std::string_view model, std::string_view outputs)
   {
@@ -770,7 +959,14 @@ outputs:
     entity.Add<MeshRender>(model, material);
   };
   addObject("Lambert", -.6f, lambert, smoothMesh);
-  addObject("Ignored unlit", 0, MaterialResource::FromData(), mesh);
+  if constexpr (std::is_same_v<Feature, DeferredRenderFeature>)
+  {
+    auto unlit = scene.CreateEntity("Unlit behind the lit surfaces");
+    unlit.Add<Transform>().SetPos({.78f, 0, -.1f});
+    unlit.Add<MeshRender>(mesh, MaterialResource::FromData({.baseColorFactor = {1, 0, 0, 1}}));
+  }
+  else
+    addObject("Ignored unlit", 0, MaterialResource::FromData(), mesh);
   addObject("Phong", 0, phong, mesh);
   addObject("Cook-Torrance", .6f, cookTorrance, mesh);
   auto light = scene.CreateEntity("Key light");
@@ -782,16 +978,16 @@ outputs:
   auto& gpu = *composer.GetRenderDevice();
   auto camera = TestCamera(scene);
   auto provider = std::make_shared<BasicSceneProvider>(scene);
-  const auto technique = composer.AddTechnique<Renderer>();
+  const auto technique = composer.AddTechnique<Renderer>(composer);
   auto& renderer = *composer.GetTechnique(technique);
   renderer.SetSceneProvider(provider);
-  auto& view = renderer.CreateGraphOutputView();
-  renderer.BindCamera(camera, UVec2(size), view);
-  view.SetRenderFeature<ForwardRenderFeature>();
+  auto& view = renderer.CreateView(renderer.CreateGraphView(UVec2(size)));
+  renderer.BindCamera(camera, view);
+  view.SetRenderFeature<Feature>();
   ImageHandle rendered{};
   composer.AddLambdaTechnique([&](TechniqueBuildContext& context)
   {
-    const auto color = view.GetResult().outputs.at(ForwardRenderFeature::ColorOutput).front().image;
+    const auto color = view.GetResult().outputs.at(Feature::ColorOutput).front().image;
     context.graph.AddPass<RenderGraphResource>("Readback Forward materials",
         [color](RenderGraph::Builder& builder, RenderGraphResource& image)
         {
@@ -826,6 +1022,9 @@ outputs:
   {
     return std::to_integer<unsigned>(pixels.at((size / 2 * size + x) * 4 + component));
   };
+  if constexpr (std::is_same_v<Feature, DeferredRenderFeature>)
+    Check(channel(lit, 63, 0) > 240 && channel(lit, 63, 2) < 10,
+          "The Unlit fullscreen draw should affect only its own stencil pixels");
   Check(channel(lit, 13, 0) > 40 && channel(lit, 13, 1) < 10, "Lambert did not shade the red object");
   Check(channel(lit, 8, 0) > channel(lit, 18, 0) + 20, "Forward did not interpolate the Lambert vertex normals");
   Check(channel(lit, 32, 1) > 40 && channel(lit, 32, 0) < 10, "Phong did not produce the green highlight");
@@ -886,6 +1085,19 @@ outputs:
 int main(int argc, char** argv)
 try
 {
+#ifdef LIGHTHOUSE_TEST_VULKAN
+  if (argc > 2 && std::string_view(argv[2]) == "TrackingSystems")
+  {
+    Config config;
+    config.AddRenderBackend<VulkanBackend>();
+    const auto result = Run<TrackingApplication>(config);
+    if (result)
+      return result;
+    Check(TrackingApplication::log->calls == std::vector<int>{1, 2, 11, 12, 11, 12, 11, 12, 11, 12, 22, 21},
+          "System initialization, update or shutdown ordering was incorrect");
+    return 0;
+  }
+#endif
   const auto name = argc > 1 ? std::string_view(argv[1]) : std::string_view{};
   std::unique_ptr<Lighthouse::IGraphicsBackend> backend;
 #ifdef LIGHTHOUSE_TEST_OPENGL
@@ -910,7 +1122,7 @@ try
   else if (mode == "RejectExtended")
   {
     RenderGraphComposer composer(std::move(device));
-    auto handle = composer.AddTechnique<Renderer>();
+    auto handle = composer.AddTechnique<Renderer>(composer);
     composer.GetTechnique(handle)->SetSceneProvider(std::make_shared<BasicSceneProvider>(Scene{"Unsupported device"}));
     bool rejected = false;
     try { composer.Compile(); }
@@ -923,12 +1135,16 @@ try
   }
   else if (mode == "CameraBindings" || mode == "WindowCameraBindings")
     RunCameraBindings(std::move(device), mode == "WindowCameraBindings");
+  else if (mode == "SplitScreen")
+    RunSplitScreen(std::move(device));
   else if (mode == "ProviderUploads")
     RunProviderUploads(std::move(device));
   else if (mode == "ImportedStereo" && argc > 3)
     RunImportedStereo(std::move(device), argv[3]);
   else if (mode == "Forward")
-    RunForward(std::move(device));
+    RunLitMaterials<ForwardRenderFeature>(std::move(device));
+  else if (mode == "Deferred")
+    RunLitMaterials<DeferredRenderFeature>(std::move(device));
   else
     Run(std::move(device));
   device.reset();

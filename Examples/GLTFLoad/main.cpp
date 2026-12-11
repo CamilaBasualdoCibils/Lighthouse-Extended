@@ -1,3 +1,4 @@
+#include <Lighthouse/Extended/Rendering/Renderer.hpp>
 #include <Lighthouse/Extended/Core/ApplicationExtended.hpp>
 #include "Lighthouse/Extended/Resources/Resource.hpp"
 #include <Lighthouse/Engine/Engine.hpp>
@@ -22,7 +23,7 @@ class GLTFLoadExample final : public Lighthouse::IApplicationExtended
 public:
     void OnStartExtended() override
     {
-        GetComposer().CreateWindowView({
+        GetRenderer().CreateWindowView({
             .title = "Lighthouse Extended - glTF Load",
             .width = 1280,
             .height = 720,
@@ -34,7 +35,7 @@ public:
                      source.asset->meshes.size(), source.asset->scenes.size());
     }
 
-    void OnUpdate(float) override {}
+    void OnUpdateExtended(float) override {}
 
 private:
     

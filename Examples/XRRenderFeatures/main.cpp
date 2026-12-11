@@ -1,3 +1,7 @@
+#include <Lighthouse/Extended/World/Systems/XRSystem.hpp>
+#include <Lighthouse/Extended/World/Entity/XROriginComponent.hpp>
+#include <Lighthouse/Extended/World/Entity/XRControllerComponent.hpp>
+#include <Lighthouse/Extended/World/Entity/XRCameraComponent.hpp>
 #include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
 #include <Lighthouse/Extended/Rendering/Feature/Scene/BasicSceneProvider.hpp>
 #include "Lighthouse/Engine/Assets/TextureLoading.hpp"
@@ -55,7 +59,7 @@ constexpr float stickDeadZone = 0.2f;
 class CardStencilView final : public IRenderView
 {
 public:
-  CardStencilView(XRView& xr, const GraphOutputView& output,
+  CardStencilView(XRView& xr, const RenderFeatureView& output,
                   const std::array<Mat4, 3>& cards,
                   const std::optional<Mat4>* wrist)
       : xr(xr), output(output), cards(cards), wrist(wrist)
@@ -432,7 +436,7 @@ private:
   };
 
   XRView& xr;
-  const GraphOutputView& output;
+  const RenderFeatureView& output;
   const std::array<Mat4, 3>& cards;
   const std::optional<Mat4>* wrist;
   std::shared_ptr<CardDraw> gpu;
@@ -446,7 +450,8 @@ class XRRenderFeatures final : public IApplicationExtended
 {
   struct Hand
   {
-    std::shared_ptr<InputAction> grip, aim, trigger;
+    std::shared_ptr<InputAction> trigger;
+    Entity trackedGrip;
     Entity marker;
     std::optional<std::size_t> held;
     Mat4 grabOffset{1};
@@ -483,35 +488,33 @@ class XRRenderFeatures final : public IApplicationExtended
                         std::span<const XRProjectionView> eyes)
   {
     wristPose.reset();
-    if (eyes.empty() || !hands[0].grip->IsActive())
+    if (eyes.empty())
       return;
-    const auto& grip = hands[0].grip->GetPose();
+    const auto grip = xr.TrackingPose(XRControl::GripPose).value_or(InputPose{});
     if (!grip.positionValid || !grip.orientationValid ||
         grip.timestamp != xr.PredictedDisplayTime() ||
         grip.space != xr.ReferenceSpace())
       return;
 
-    const auto& eye = eyes.front().projection.pose;
-    const Vec3 head =
-        (eye.position + eyes.back().projection.pose.position) * 0.5f;
+    const auto headTransform = SceneWorldMatrix(objects.Registry(), camera.ID());
+    const Vec3 head = Vec3(headTransform[3]);
     // The grip pose puts the panel just behind and above the controller.
-    const Vec3 center =
-        grip.position + grip.orientation * Vec3(0, 0.055f, 0.08f);
+    const auto gripTransform = SceneWorldMatrix(objects.Registry(), hands[0].trackedGrip.ID());
+    const Vec3 center = Vec3(gripTransform * Vec4(0, .055f, .08f, 1));
     const Vec3 toHead = head - center;
     if (glm::dot(toHead, toHead) < 0.01f)
       return;
     const Vec3 normal = glm::normalize(toHead);
-    Vec3 right = glm::cross(eye.orientation * Vec3(0, 1, 0), normal);
+    Vec3 right = glm::cross(Vec3(headTransform[1]), normal);
     if (glm::dot(right, right) < 0.0001f)
     {
-      const Vec3 eyeRight = eye.orientation * Vec3(1, 0, 0);
+      const Vec3 eyeRight = Vec3(headTransform[0]);
       right = eyeRight - normal * glm::dot(eyeRight, normal);
     }
     right = glm::normalize(right);
     const Vec3 up = glm::cross(normal, right);
-    const Vec3 world = center + TrackingOrigin();
     wristPose = Mat4(Vec4(right * 0.23f, 0), Vec4(up * 0.104f, 0),
-                     Vec4(normal, 0), Vec4(world, 1));
+                     Vec4(normal, 0), Vec4(center, 1));
   }
 
   void DrawWristTiming(const XRView& xr) const
@@ -591,9 +594,10 @@ class XRRenderFeatures final : public IApplicationExtended
              pose.timestamp == xr.PredictedDisplayTime() &&
              pose.space == xr.ReferenceSpace();
     };
-    for (auto& hand : hands)
+    for (std::uint32_t i = 0; i < hands.size(); ++i)
     {
-      const auto& grip = hand.grip->GetPose();
+      auto& hand = hands[i];
+      const auto grip = xr.TrackingPose(XRControl::GripPose, i).value_or(InputPose{});
       const bool pressed = hand.trigger->GetAxis1D() >= 0.5f;
       const bool newPress = pressed && !hand.pressed;
       hand.pressed = pressed;
@@ -606,25 +610,18 @@ class XRRenderFeatures final : public IApplicationExtended
         continue;
       }
 
-      const Vec3 position = grip.position + TrackingOrigin();
-      if (marker.GetPos() != position || marker.GetRot() != grip.orientation ||
-          marker.GetScale() != Vec3(0.075f))
-      {
-        marker.SetPos(position);
-        marker.SetRot(grip.orientation);
-        marker.SetScale(Vec3(0.075f));
-      }
-      const Mat4 gripMatrix =
-          glm::translate(Mat4(1), position) * glm::mat4_cast(grip.orientation);
+      marker.SetScale(Vec3(.075f));
+      const Mat4 gripMatrix = SceneWorldMatrix(objects.Registry(), hand.trackedGrip.ID());
 
       if (!pressed)
         hand.held.reset();
       if (newPress)
       {
-        const auto& aim = hand.aim->GetPose();
+        const auto aim = xr.TrackingPose(XRControl::AimPose, i).value_or(InputPose{});
         const auto& ray = current(aim) ? aim : grip;
-        hand.held = PickPanel(ray.position + TrackingOrigin(),
-                              ray.orientation * Vec3(0, 0, -1));
+        const auto originTransform = SceneWorldMatrix(objects.Registry(), origin.ID());
+        hand.held = PickPanel(Vec3(originTransform * Vec4(ray.position, 1)),
+                              Vec3(originTransform * Vec4(ray.orientation * Vec3(0, 0, -1), 0)));
         if (hand.held)
           hand.grabOffset = glm::inverse(gripMatrix) *
                             panels[*hand.held].Get<Transform>().GetMatrix();
@@ -711,7 +708,9 @@ class XRRenderFeatures final : public IApplicationExtended
   std::shared_ptr<InputAction> move;
   Vec3 worldOffset{0};
   Vec3 walkForward{0, 0, -1};
-  float frameDelta{};
+  Entity origin, camera;
+  XRView* trackingView{};
+  std::shared_ptr<InputActionSet> controllerInput;
   bool placed{};
   std::array<Mat4, 3> cardTransforms{Mat4(0), Mat4(0), Mat4(0)};
 
@@ -749,14 +748,15 @@ class XRRenderFeatures final : public IApplicationExtended
               << system.maxSwapchainHeight
               << "\nMax layers: " << system.maxLayerCount << '\n';
 
-    auto& composer = GetComposer();
+    auto& composer = GetRenderer();
     auto session = display->CreateSession(*composer.GetRenderDevice());
     for (const auto& target : session->Targets())
       std::cout << "XR target: " << target.width << 'x' << target.height
                 << ", format " << static_cast<int>(target.format) << '\n';
 
-    const auto xrHandle = composer.CreateView<XRView>(std::move(session));
+    const auto xrHandle = composer.CreateXRView(std::move(session));
     auto* xr = composer.GetView<XRView>(xrHandle);
+    trackingView = xr;
     auto* window = composer.GetView<WindowView>(
         composer.CreateWindowView({.title = "XRRenderFeatures"}));
      /* auto scene = Resource::LoadScene(
@@ -813,82 +813,65 @@ auto curtains =
       fill.Add<Light>().intensity = 0.8f;
     }
 
-    auto& wireframe = GetRenderer().CreateGraphOutputView();
-    auto& forward = GetRenderer().CreateGraphOutputView();
-    auto& unlit = GetRenderer().CreateGraphOutputView();
+    const auto wireframeOutput = composer.CreateXRGraphView(xrHandle);
+    auto& wireframe = composer.CreateView(wireframeOutput);
+    const auto forwardOutput = composer.CreateXRGraphView(xrHandle);
+    auto& forward = composer.CreateView(forwardOutput);
+    const auto unlitOutput = composer.CreateXRGraphView(xrHandle);
+    auto& unlit = composer.CreateView(unlitOutput);
     objects = scene;
-    const auto input = GetInputSystem().CreateActionSet("Controller panels");
+    controllerInput = GetInputSystem().CreateActionSet("Controller panels");
     CreateInteractionEntities();
+    origin = scene.CreateEntity("Courtyard tracking origin");
+    origin.Add<Transform>().SetPos(TrackingOrigin());
+    origin.Add<XROriginComponent>().xrView = xrHandle;
+    camera = scene.CreateEntity("Headset camera");
+    camera.Add<Transform>().SetParent(origin.ID());
+    camera.Add<XRCameraComponent>().nearPlane = .05f;
+    camera.Get<XRCameraComponent>().farPlane = 100.f;
     for (std::size_t i = 0; i < hands.size(); ++i)
     {
-      const std::string side = i == 0 ? "Left " : "Right ";
+      const std::string side = i == 0 ? "Left" : "Right";
       auto& hand = hands[i];
-      hand.grip = input->AddAction(side + "grip", InputActionType::Pose);
-      hand.aim = input->AddAction(side + "aim", InputActionType::Pose);
-      hand.trigger =
-          input->AddAction(side + "trigger", InputActionType::Axis1D);
+      hand.trackedGrip = scene.CreateEntity(side + " grip");
+      hand.trackedGrip.Add<Transform>().SetParent(origin.ID());
+      hand.trackedGrip.Add<XRControllerComponent>().hand = i == 0 ? XRHand::Left : XRHand::Right;
+      hand.marker.Get<Transform>().SetParent(hand.trackedGrip.ID());
+      hand.trigger = controllerInput->AddAction(side + " trigger", InputActionType::Axis1D);
       if (controllers[i])
-      {
-        hand.grip->Bind(controllers[i],
-                        InputControl::Pose(XRControl::GripPose));
-        hand.aim->Bind(controllers[i], InputControl::Pose(XRControl::AimPose));
-        hand.trigger->Bind(controllers[i],
-                           InputControl::Axis(XRControl::Trigger));
-      }
+        hand.trigger->Bind(controllers[i], InputControl::Axis(XRControl::Trigger));
     }
-    move = input->AddAction("Left thumbstick movement", InputActionType::Axis2D);
+    move = controllerInput->AddAction("Left thumbstick movement", InputActionType::Axis2D);
     if (controllers[0])
       move->Bind(controllers[0], InputControl::Axis2D(XRControl::Thumbstick));
-    input->SetEnabled(true);
-    auto camera = scene.CreateEntity("Courtyard tracking origin");
-    camera.Add<Transform>().SetPos(TrackingOrigin());
-    std::get<CameraAsset::Perspective>(camera.Add<CameraComponent>().projection).znear = .05f;
+    controllerInput->SetEnabled(true);
+    GetSystem<XRSystem>()->AddScene(scene);
     GetRenderer().SetSceneProvider(std::make_shared<BasicSceneProvider>(scene));
-    GetRenderer().BindCamera(camera, xrHandle, wireframe);
-    GetRenderer().BindCamera(camera, xrHandle, forward);
-    GetRenderer().BindCamera(camera, xrHandle, unlit);
+    GetRenderer().BindCamera(camera, wireframe);
+    GetRenderer().BindCamera(camera, forward);
+    GetRenderer().BindCamera(camera, unlit);
     wireframe.SetRenderFeature<WireframeRenderFeature>();
     unlit.SetRenderFeature<UnlitRenderFeature>();
     forward.SetRenderFeature<ForwardRenderFeature>();
 
-    GetRenderer().SetFrameUpdate([this, xr, camera]() mutable
-    {
-      const auto projections = xr->Views();
-      const bool active = !projections.empty() && projections.size() == xr->Targets().size();
-      if (active)
-      {
-        GetInputSystem().Update();
-        const auto& head = projections.front().projection.pose;
-        if (head.orientationValid)
-          UpdateLocomotion(head.orientation, frameDelta);
-        frameDelta = 0;
-        camera.Get<Transform>().SetPos(TrackingOrigin());
-        UpdateInteraction(*xr, projections);
-        for (std::size_t i = 0; i < panels.size(); ++i)
-          cardTransforms[i] = panels[i].Get<Transform>().GetMatrix();
-      }
-#ifdef LIGHTHOUSE_IMGUI
-      UpdateWristPanel(*xr, active ? projections : std::span<const XRProjectionView>{});
-#endif
-    });
     const std::optional<Mat4>* wrist = nullptr;
 #ifdef LIGHTHOUSE_IMGUI
     ImGuiRenderTargetView* timing = nullptr;
     if (controllers[0])
     {
       timing = composer.GetView<ImGuiRenderTargetView>(
-          composer.CreateView<ImGuiRenderTargetView>(
+          composer.CreateOutputView<ImGuiRenderTargetView>(
               ImGuiRenderTargetDesc{.resolution = {512, 232}},
               [this, xr] { DrawWristTiming(*xr); }));
       wrist = &wristPose;
     }
 #endif
     auto* masks =
-        composer.GetView<CardStencilView>(composer.CreateView<CardStencilView>(
+        composer.GetView<CardStencilView>(composer.CreateOutputView<CardStencilView>(
             *xr, wireframe, cardTransforms, wrist));
 
-    composer.AddLambdaTechnique(
-        [xr, window, masks, &wireframe, &unlit, &forward
+    composer.AddPostTechnique<LambdaTechnique>(
+        [this, xr, window, masks, wireframeOutput, unlitOutput, forwardOutput
 #ifdef LIGHTHOUSE_IMGUI
          ,
          timing
@@ -896,10 +879,10 @@ auto curtains =
     ](TechniqueBuildContext& context)
         {
           auto colors =
-              unlit.GetResult().outputs.at(UnlitRenderFeature::ColorOutput);
-          const auto& wireColors = wireframe.GetResult().outputs.at(
+              GetRenderer().GetView<GraphView>(unlitOutput)->GetResult().outputs.at(UnlitRenderFeature::ColorOutput);
+          const auto& wireColors = GetRenderer().GetView<GraphView>(wireframeOutput)->GetResult().outputs.at(
               WireframeRenderFeature::ColorOutput);
-          const auto& forwardColors = forward.GetResult().outputs.at(ForwardRenderFeature::ColorOutput);
+          const auto& forwardColors = GetRenderer().GetView<GraphView>(forwardOutput)->GetResult().outputs.at(ForwardRenderFeature::ColorOutput);
           for (std::size_t i = 0; i < colors.size(); ++i)
           {
             colors[i].image = masks->Composite(context.graph, i, colors[i],
@@ -972,10 +955,22 @@ auto curtains =
   }
 
 public:
-  void OnUpdate(float deltaTime) override
+  void OnUpdateExtended(float deltaTime) override
   {
-    frameDelta = deltaTime;
-    auto& composer = GetComposer();
+    GetInputSystem().Update(controllerInput);
+    const auto projections = trackingView->Views();
+    if (!projections.empty())
+    {
+      UpdateLocomotion(camera.Get<Transform>().GetRot(), deltaTime);
+      origin.Get<Transform>().SetPos(TrackingOrigin());
+      UpdateInteraction(*trackingView, projections);
+      for (std::size_t i = 0; i < panels.size(); ++i)
+        cardTransforms[i] = panels[i].Get<Transform>().GetMatrix();
+    }
+#ifdef LIGHTHOUSE_IMGUI
+    UpdateWristPanel(*trackingView, projections);
+#endif
+    auto& composer = GetRenderer();
 #ifdef LIGHTHOUSE_IMGUI
     if (deltaTime > 0.001f && std::isfinite(deltaTime))
     {

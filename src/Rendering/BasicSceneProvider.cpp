@@ -1,3 +1,4 @@
+#include <Lighthouse/Extended/World/Entity/XRCameraComponent.hpp>
 #include <Lighthouse/Engine/Assets/GLTFAccessorReader.hpp>
 #include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
 #include <Lighthouse/Extended/World/Entity/MeshRender.hpp>
@@ -1038,11 +1039,16 @@ void BasicSceneProvider::PrepareMeshes(IRenderDevice& device)
 void BasicSceneProvider::DiscoverCameras()
 {
   m_cameras.clear();
-  auto cameras = m_scene.Registry().view<CameraComponent>();
-  for (const auto entity : cameras)
-    for (const auto& entry : cameras.get<CameraComponent>(entity).EffectiveViews())
-      if (auto frame = entry.second.lock(); frame && frame->active)
-        m_cameras.push_back(std::move(frame));
+  const auto discover = [this]<class Camera>()
+  {
+    const auto cameras = m_scene.Registry().view<Camera>();
+    for (const auto entity : cameras)
+      for (const auto& entry : cameras.template get<Camera>(entity).EffectiveViews())
+        if (auto frame = entry.second.lock(); frame && frame->active)
+          m_cameras.push_back(std::move(frame));
+  };
+  discover.template operator()<CameraComponent>();
+  discover.template operator()<XRCameraComponent>();
 }
 
 void BasicSceneProvider::PrepareFrame()
