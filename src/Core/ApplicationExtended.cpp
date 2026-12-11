@@ -65,11 +65,16 @@ void IApplicationExtended::OnUpdate(float deltaTime)
 {
   try
   {
+    if (auto* xr = GetSystem<XRSystem>())
+      xr->BeginFrame();
     m_dispatching = true;
     for (const auto& entry : m_systems)
       entry.system->Update(deltaTime);
     m_dispatching = false;
     OnUpdateExtended(deltaTime);
+    OnPreRender();
+    CallRender();
+    OnPostRender();
   }
   catch (...)
   {
@@ -80,6 +85,11 @@ void IApplicationExtended::OnUpdate(float deltaTime)
   }
   if (auto* xr = GetSystem<XRSystem>())
     xr->FinishFrame();
+}
+
+void IApplicationExtended::CallRender()
+{
+  GetRenderer().Render();
 }
 
 Renderer& IApplicationExtended::GetRenderer()

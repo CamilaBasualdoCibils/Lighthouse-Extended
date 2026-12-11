@@ -61,6 +61,7 @@
     "gtest",
     "rpclib",
     "entt",
+    "tbb",
     "fastgltf",
     "shader-slang",
     "yaml-cpp",

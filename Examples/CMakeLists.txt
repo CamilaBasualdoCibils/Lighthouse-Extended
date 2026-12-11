@@ -47,15 +47,11 @@ if(TARGET Lighthouse::OpenXRBackend)
 endif()
 
 
-add_executable(LighthouseLitScene LitScene/main.cpp)
-target_link_libraries(LighthouseLitScene PRIVATE Lighthouse::Extended)
- foreach(backend IN ITEMS Vulkan OpenGL)
-        if(TARGET Lighthouse::${backend}Backend)
-            target_link_libraries(LighthouseLitScene PRIVATE Lighthouse::${backend}Backend)
-            string(TOUPPER ${backend} backend_upper)
-            target_compile_definitions(LighthouseLitScene PRIVATE LIGHTHOUSE_XR_RENDER_FEATURE_${backend_upper}=1)
-        endif()
-    endforeach()
+if(TARGET Lighthouse::GLFWBackend AND TARGET Lighthouse::VulkanBackend)
+    add_executable(LighthouseLitScene LitScene/main.cpp)
+    target_link_libraries(LighthouseLitScene PRIVATE
+        Lighthouse::Extended Lighthouse::GLFWBackend Lighthouse::VulkanBackend)
+endif()
 
 if(TARGET Lighthouse::VulkanBackend)
     add_executable(LighthouseSplitScreen SplitScreen/main.cpp)

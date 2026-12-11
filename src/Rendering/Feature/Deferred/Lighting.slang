@@ -40,6 +40,8 @@ float4 LightingPS(float4 pixel : SV_Position) : SV_Target0
         float4 positionAndRange = lights.values[4 * i];
         float4 directionAndType = lights.values[4 * i + 1];
         float3 radiance = lights.values[4 * i + 2].rgb;
+        if (all(radiance == 0.0))
+            continue;
         float2 cone = lights.values[4 * i + 3].xy;
         uint type = uint(directionAndType.w);
         float3 toLight = -directionAndType.xyz;

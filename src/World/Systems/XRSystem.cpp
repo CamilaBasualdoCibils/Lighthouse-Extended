@@ -30,7 +30,7 @@ bool XRSystem::RemoveScene(const Scene& scene)
   }) != 0;
 }
 
-void XRSystem::Update(float)
+void XRSystem::BeginFrame()
 {
   FinishFrame();
   for (auto& tracked : m_scenes)
@@ -49,7 +49,10 @@ void XRSystem::Update(float)
       view->Begin(m_composer);
     }
   }
+}
 
+void XRSystem::Update(float)
+{
   for (auto& tracked : m_scenes)
   {
     auto& registry = tracked.scene.Registry();

@@ -3,6 +3,9 @@
 #include <gtest/gtest.h>
 
 #ifdef LIGHTHOUSE_IMGUI
+#include <Lighthouse/Engine/Core/EngineRuntime.hpp>
+#include <Lighthouse/Extended/Editor/EntitySystemTool.hpp>
+
 namespace {
 struct InspectedComponent {
     int calls{};
@@ -23,6 +26,21 @@ struct OtherInspectedComponent {
 struct UninspectedComponent { int value{42}; };
 inline const bool inspectedRegistered = Lighthouse::RegisterComponentInspector<InspectedComponent>("InspectedComponent");
 inline const bool otherRegistered = Lighthouse::RegisterComponentInspector<OtherInspectedComponent>("OtherInspectedComponent");
+
+TEST(SceneInspectorTests, RetainsSceneAfterTheOriginalHandleGoesOutOfScope)
+{
+    Lighthouse::EngineRuntime runtime;
+    Lighthouse::Entity entity;
+    auto tool = [&] {
+        Lighthouse::Scene scene("Inspector-owned scene");
+        entity = scene.CreateEntity("Retained entity");
+        return std::make_unique<Lighthouse::EntitySystemTool>(runtime, scene, [] {});
+    }();
+
+    EXPECT_TRUE(entity.IsValid());
+    tool.reset();
+    EXPECT_FALSE(entity.IsValid());
+}
 
 TEST(SceneInspectorTests, InvokesInspectorsOnStoredComponentsAndSkipsOthers) {
     auto* context = ImGui::CreateContext();

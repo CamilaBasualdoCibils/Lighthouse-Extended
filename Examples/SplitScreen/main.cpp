@@ -52,7 +52,7 @@ class SplitScreenExample final : public IApplicationExtended
     GetRenderer().AddPostTechnique<Examples::SplitScreenTechnique>(GetRenderer(), left, right, window);
   }
 
-  void OnUpdateExtended(float) override { GetRenderer().Render(); }
+  void OnUpdateExtended(float) override {}
 };
 }
 

@@ -546,6 +546,7 @@ class XRRenderFeatures final : public IApplicationExtended
   float frameMs{};
   float smoothFrameMs{};
   float renderMs{};
+  std::chrono::steady_clock::time_point renderStart;
 #endif
 
   void CreateInteractionEntities()
@@ -970,7 +971,6 @@ public:
 #ifdef LIGHTHOUSE_IMGUI
     UpdateWristPanel(*trackingView, projections);
 #endif
-    auto& composer = GetRenderer();
 #ifdef LIGHTHOUSE_IMGUI
     if (deltaTime > 0.001f && std::isfinite(deltaTime))
     {
@@ -980,15 +980,22 @@ public:
                                       std::min(deltaTime * 6.f, 1.f))
                           : frameMs;
     }
-    const auto renderStart = std::chrono::steady_clock::now();
 #endif
-    composer.Render();
+  }
+
 #ifdef LIGHTHOUSE_IMGUI
+  void OnPreRender() override
+  {
+    renderStart = std::chrono::steady_clock::now();
+  }
+
+  void OnPostRender() override
+  {
     renderMs = std::chrono::duration<float, std::milli>(
                    std::chrono::steady_clock::now() - renderStart)
                    .count();
-#endif
   }
+#endif
 };
 } // namespace
 

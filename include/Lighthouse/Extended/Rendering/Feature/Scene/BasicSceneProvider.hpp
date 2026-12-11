@@ -44,6 +44,8 @@ struct MeshPage
   std::shared_ptr<const MeshPageStorage> storage;
 };
 
+struct LightStorage;
+
 struct LightPage
 {
   // One light occupies four float4 registers in the uniform buffer.
@@ -58,7 +60,7 @@ struct LightPage
 
   RenderGraphResource buffer{kInvalidGraphResource};
   std::uint32_t count{};
-  std::shared_ptr<const void> storage;
+  std::shared_ptr<LightStorage> storage;
 };
 
 class BindlessResourceTable;

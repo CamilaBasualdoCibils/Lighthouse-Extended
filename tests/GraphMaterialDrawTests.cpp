@@ -240,6 +240,8 @@ private:
   IRenderDevice* device{};
 };
 
+enum LifecycleEvent { Gameplay = 30, PreRender, RenderGraphExecuted, PostRender };
+
 struct LifecycleLog
 {
   std::vector<int> calls;
@@ -306,11 +308,20 @@ private:
     RegisterSystem<ProbeSystem<1>>(log);
     RegisterSystem<ProbeSystem<2>>(log);
     Check(GetSystem<ProbeSystem<2>>() != nullptr, "Registered application system was unavailable");
+    GetRenderer().AddPostTechnique<LambdaTechnique>([](TechniqueBuildContext& context)
+    {
+      context.graph.AddPass<int>("Lifecycle probe",
+          [](RenderGraph::Builder& builder, int&) { builder.SetSideEffect(); },
+          [](int, FrameGraphPassResources&, RenderGraphExecutePassContext&) {
+            log->calls.push_back(RenderGraphExecuted);
+          });
+    });
   }
 
   void OnUpdateExtended(float) override
   {
     Check(log->calls.back() == 12, "Systems did not run before gameplay");
+    log->calls.push_back(Gameplay);
     Check(invalid.Get<Transform>().GetPos() == Vec3(20, 21, 22), "Invalid hierarchy changed tracking transform");
     const auto head = headset.Get<Transform>().GetPos();
     const auto aim = rightAim.Get<Transform>().GetPos();
@@ -339,6 +350,18 @@ private:
     else
       Check(aim == Vec3(1, 7, 1), "Invalid reparenting overwrote the tracked pose");
     ++step;
+  }
+
+  void OnPreRender() override
+  {
+    log->calls.push_back(PreRender);
+  }
+
+  void OnPostRender() override
+  {
+    log->calls.push_back(PostRender);
+    Check(!GetRenderer().GetView<XRView>(replacement)->HasOpenFrame(),
+          "Post-render ran before the Composer finished the XR frame");
   }
 };
 
@@ -1066,10 +1089,26 @@ outputs:
   Check(channel(mapped, 51, 2) < channel(dielectric, 51, 2) && !view.NeedsRebuild(),
         "A grazing normal map should reduce direct lighting without a rebuild");
 
-  scene.Registry().get<Light>(light.ID()).enabled = false;
-  const auto dark = render();
+  light.Get<Transform>().SetRotEuler({glm::pi<float>(), 0, 0});
+  renderFrame();
+  gpu.WaitIdle();
+  const auto rotated = gpu.ReadImage(rendered);
+  Check(channel(rotated, 13, 1) == 0 && !view.NeedsRebuild(),
+        "Rotating the light away should update lighting without a rebuild");
+
+  light.Get<Transform>().SetRotEuler(Vec3(0));
+  light.Get<Light>().enabled = false;
+  renderFrame();
+  gpu.WaitIdle();
+  const auto dark = gpu.ReadImage(rendered);
   Check(channel(dark, 13, 0) == 0 && channel(dark, 32, 1) == 0 && channel(dark, 51, 2) == 0,
-        "Forward materials should be dark with no enabled lights");
+        "Lit materials should be dark after disabling the light without a rebuild");
+  light.Get<Light>().enabled = true;
+  renderFrame();
+  gpu.WaitIdle();
+  Check(channel(gpu.ReadImage(rendered), 13, 1) > 40 && !view.NeedsRebuild(),
+        "Re-enabling the light should restore illumination without a rebuild");
+  light.Get<Light>().enabled = false;
   cookTorrance.SetParameter("Emissive", Vec3(1, 1, 1));
   cookTorrance.SetTexture("emissiveTexture", TextureResource::FromData(ImageData({1, 1}, ImageFormat::RGBA8,
       {std::byte{0}, std::byte{128}, std::byte{0}, std::byte{255}})));
@@ -1093,8 +1132,13 @@ try
     const auto result = Run<TrackingApplication>(config);
     if (result)
       return result;
-    Check(TrackingApplication::log->calls == std::vector<int>{1, 2, 11, 12, 11, 12, 11, 12, 11, 12, 22, 21},
-          "System initialization, update or shutdown ordering was incorrect");
+    std::vector<int> expected{1, 2};
+    const std::array<int, 6> frame{11, 12, Gameplay, PreRender, RenderGraphExecuted, PostRender};
+    for (int i = 0; i < 4; ++i)
+      expected.insert(expected.end(), frame.begin(), frame.end());
+    expected.insert(expected.end(), {22, 21});
+    Check(TrackingApplication::log->calls == expected,
+          "Application lifecycle order was incorrect or rendered more than once");
     return 0;
   }
 #endif

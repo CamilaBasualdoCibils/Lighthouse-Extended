@@ -46,9 +46,13 @@ protected:
 
   virtual void OnStartExtended() = 0;
   virtual void OnUpdateExtended(float deltaTime) = 0;
+  virtual void OnPreRender() {}
+  // Runs after the CPU render call returns. GPU work may still be in flight.
+  virtual void OnPostRender() {}
 
 private:
   using IApplication::GetComposer;
+  void CallRender();
   struct RegisteredSystem
   {
     std::type_index type;

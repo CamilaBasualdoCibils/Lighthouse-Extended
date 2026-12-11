@@ -1,3 +1,4 @@
+#include <execution>
 #include <Lighthouse/Extended/World/Entity/XRCameraComponent.hpp>
 #include <Lighthouse/Engine/Assets/GLTFAccessorReader.hpp>
 #include <Lighthouse/Extended/World/Entity/CameraComponent.hpp>
@@ -236,7 +237,6 @@ struct BasicSceneProvider::State
     std::vector<ResolvedMeshVertex> vertices;
     std::vector<std::uint32_t> indices;
   };
-  using DecodeRequest = std::variant<std::shared_ptr<Request>, std::shared_ptr<MeshRequest>>;
 
   struct MaterialRequest
   {
@@ -248,8 +248,39 @@ struct BasicSceneProvider::State
     MaterialHandle source;
     std::uint64_t revision{};
     std::promise<ResolvedMaterial> promise;
+    struct Fields
+    {
+      std::size_t offset;
+      std::array<float, 4> value;
+    };
+    std::size_t size{};
+    std::vector<Fields> fields;
     std::vector<std::byte> bytes;
     std::vector<Texture> textures;
+  };
+
+  using DecodeRequest = std::variant<std::shared_ptr<Request>, std::shared_ptr<MeshRequest>,
+                                     std::shared_ptr<MaterialRequest>>;
+
+  // Hold decode jobs until the scene and its material dependencies have been collected.
+  struct Collection
+  {
+    explicit Collection(State& owner) : state(owner)
+    {
+      const std::scoped_lock lock(state.mutex);
+      ++state.collecting;
+    }
+
+    ~Collection()
+    {
+      {
+        const std::scoped_lock lock(state.mutex);
+        --state.collecting;
+      }
+      state.available.notify_one();
+    }
+
+    State& state;
   };
 
   explicit State(IRenderDevice& d)
@@ -343,33 +374,50 @@ struct BasicSceneProvider::State
     meshes.push_back(std::move(data));
   }
 
+  void DecodeMaterial(const std::shared_ptr<MaterialRequest>& request)
+  {
+    request->bytes.resize(request->size);
+    for (const auto& field : request->fields)
+      std::memcpy(request->bytes.data() + field.offset, field.value.data(), sizeof(field.value));
+    request->fields.clear();
+    const std::scoped_lock lock(mutex);
+    pendingMaterials.push_back(request);
+  }
+
   void Decode(std::stop_token stop)
   {
     while (!stop.stop_requested())
     {
-      DecodeRequest request;
+      std::deque<DecodeRequest> batch;
       {
         std::unique_lock lock(mutex);
-        if (!available.wait(lock, stop, [&] { return !queue.empty(); }))
+        if (!available.wait(lock, stop, [&] { return collecting == 0 && !queue.empty(); }))
           return;
-        request = std::move(queue.front());
-        queue.pop_front();
+        batch.swap(queue);
       }
 
-      std::visit([&](const auto& pending)
+      // Decode only immutable resource data here. ECS access and GPU work
+      // remain on the application/render thread.
+      std::for_each(std::execution::par, batch.begin(), batch.end(), [this](const DecodeRequest& request)
       {
-        try
+        std::visit([this](const auto& pending)
         {
-          if constexpr (std::is_same_v<typename std::decay_t<decltype(pending)>::element_type, Request>)
-            DecodeTexture(pending);
-          else
-            DecodeGeometry(pending);
-        }
-        catch (...)
-        {
-          Fail(pending, std::current_exception());
-        }
-      }, request);
+          try
+          {
+            using Job = typename std::decay_t<decltype(pending)>::element_type;
+            if constexpr (std::is_same_v<Job, Request>)
+              DecodeTexture(pending);
+            else if constexpr (std::is_same_v<Job, MeshRequest>)
+              DecodeGeometry(pending);
+            else
+              DecodeMaterial(pending);
+          }
+          catch (...)
+          {
+            Fail(pending, std::current_exception());
+          }
+        }, request);
+      });
     }
   }
 
@@ -377,6 +425,7 @@ struct BasicSceneProvider::State
   std::unique_ptr<BindlessResourceTable> table;
   std::mutex mutex;
   std::condition_variable_any available;
+  std::size_t collecting{};
   std::deque<DecodeRequest> queue;
   std::deque<DecodedMesh> meshes;
   std::map<MeshKey, std::shared_future<ResolvedMesh>> meshFutures;
@@ -416,6 +465,7 @@ void BasicSceneProvider::BuildGraph(TechniqueBuildContext& context)
     m_state = std::make_unique<State>(context.device);
   if (&m_state->device != &context.device)
     throw std::logic_error("Scene provider cannot change render devices");
+  const State::Collection collection(*m_state);
   DiscoverCameras();
   m_uploads = BuildUploadGraph(context.graph);
   PrepareMeshes(context.device);
@@ -530,7 +580,8 @@ std::shared_future<ResolvedMaterial> BasicSceneProvider::Resolve(const MaterialH
       throw std::invalid_argument("GPU material resolution requires a graph material instance");
     const auto& graph = *instance->GetMaterial();
     const Graph::MaterialGpuLayout layout{graph.parameters.size(), graph.textureParameters.size()};
-    request->bytes.resize(layout.GetSize());
+    request->size = layout.GetSize();
+    request->fields.reserve(graph.parameters.size() + 2 * graph.textureParameters.size());
     std::size_t slot = 0;
     for (const auto& [name, definition] : graph.parameters)
     {
@@ -544,7 +595,7 @@ std::shared_future<ResolvedMaterial> BasicSceneProvider::Resolve(const MaterialH
             result[i] = value[i];
         return result;
       }, instance->Get(name));
-      std::memcpy(request->bytes.data() + slot++ * layout.slotBytes, values.data(), sizeof(values));
+      request->fields.push_back({slot++ * layout.slotBytes, values});
     }
 
     std::size_t index = 0;
@@ -555,15 +606,17 @@ std::shared_future<ResolvedMaterial> BasicSceneProvider::Resolve(const MaterialH
       const auto channel = transform.channel.value_or(coordinates.channel);
       const auto c = std::cos(transform.rotation);
       const auto s = std::sin(transform.rotation);
-      const std::array rows{c * transform.scale.x, -s * transform.scale.y, transform.offset.x, float(channel == 1),
-                            s * transform.scale.x, c * transform.scale.y, transform.offset.y, 0.0f};
       const auto offset = layout.TextureSlot(index++) * layout.slotBytes;
-      std::memcpy(request->bytes.data() + offset + layout.slotBytes, rows.data(), sizeof(rows));
+      request->fields.push_back({offset + layout.slotBytes,
+          {c * transform.scale.x, -s * transform.scale.y, transform.offset.x, float(channel == 1)}});
+      request->fields.push_back({offset + 2 * layout.slotBytes,
+          {s * transform.scale.x, c * transform.scale.y, transform.offset.y, 0.0f}});
       request->textures.push_back({offset,
           Resolve(material.ResolveTextureParameter(name), name == "baseColor" || name == "emissiveTexture")});
     }
     const std::scoped_lock lock(m_state->mutex);
-    m_state->pendingMaterials.push_back(request);
+    m_state->queue.push_back(request);
+    m_state->available.notify_one();
   }
   catch (...)
   {
@@ -985,6 +1038,7 @@ MaterialHandle BasicSceneProvider::LegacyMaterial(const Graph::MaterialSystem& m
 void BasicSceneProvider::PrepareMeshes(IRenderDevice& device)
 {
   m_pages.clear();
+  std::vector<ModelHandle> models;
   std::vector<UVec4> instances;
   std::vector<Mat4> transforms;
   auto storage = std::make_shared<MeshPageStorage>(device);
@@ -1000,9 +1054,17 @@ void BasicSceneProvider::PrepareMeshes(IRenderDevice& device)
     if (storage->draws.size() == UINT32_MAX)
       throw std::runtime_error("Basic scene provider exceeds 32-bit draw limits");
     const auto record = static_cast<std::uint32_t>(storage->draws.size());
-    auto& draw = storage->draws.emplace_back();
-    draw.material = component.material;
-    draw.geometry = Resolve(component.mesh);
+    storage->draws.emplace_back().material = component.material;
+    models.push_back(component.mesh);
+    storage->entities.push_back(entity);
+    storage->materialRevisions.push_back(component.material.GetRevision());
+    instances.emplace_back(record, record, 0, 0);
+    transforms.push_back(world);
+  }
+  for (std::size_t i = 0; i < models.size(); ++i)
+  {
+    auto& draw = storage->draws[i];
+    draw.geometry = Resolve(models[i]);
     const auto instance = draw.material.GetGraphInstance();
     if (instance && instance->GetMaterial()->shadingType == "lighthouse.lit")
       draw.preparedMaterial = std::make_shared<std::shared_future<ResolvedMaterial>>(Resolve(draw.material));
@@ -1023,10 +1085,6 @@ void BasicSceneProvider::PrepareMeshes(IRenderDevice& device)
     {
       draw.unlitPreparationError = std::current_exception();
     }
-    storage->entities.push_back(entity);
-    storage->materialRevisions.push_back(draw.material.GetRevision());
-    instances.emplace_back(record, record, 0, 0);
-    transforms.push_back(world);
   }
   if (storage->draws.empty())
     return;
@@ -1051,9 +1109,65 @@ void BasicSceneProvider::DiscoverCameras()
   discover.template operator()<XRCameraComponent>();
 }
 
+struct LightStorage
+{
+  explicit LightStorage(IRenderDevice& device) : device(device) {}
+  ~LightStorage()
+  {
+    if (buffer) device.DestroyBuffer(buffer);
+  }
+
+  static LightPage::Light Pack(const entt::registry& registry, EntityID entity)
+  {
+    const auto* light = registry.valid(entity) ? registry.try_get<Light>(entity) : nullptr;
+    if (!light || !light->enabled || !(light->intensity > 0) ||
+        (light->type != LightType::Directional && !(light->range > 0)))
+      return {Vec4(0), Vec4(0), Vec4(0), Vec4(0)};
+
+    const auto world = SceneWorldMatrix(registry, entity);
+    auto direction = -Vec3(world[2]);
+    const auto length = glm::length(direction);
+    direction = length > 0 ? direction / length : Vec3(0, 0, -1);
+    return {Vec4(Vec3(world[3]), light->range), Vec4(direction, float(light->type)),
+            Vec4(light->color * light->intensity, 0),
+            {std::cos(glm::radians(light->innerAngle)), std::cos(glm::radians(light->outerAngle)), 0, 0}};
+  }
+
+  void Refresh(const entt::registry& registry)
+  {
+    bool changed = false;
+    for (std::size_t i = 0; i < entities.size(); ++i)
+    {
+      const auto packed = Pack(registry, entities[i]);
+      if (std::memcmp(&lights[i], &packed, sizeof(packed)) != 0)
+      {
+        lights[i] = packed;
+        changed = true;
+      }
+    }
+    if (!changed)
+      return;
+    const auto bytes = AsBytes(lights);
+    auto mapped = device.MapMemory(buffer);
+    std::memcpy(mapped.data(), bytes.data(), bytes.size());
+    device.FlushMappedMemoryRange(buffer, 0, bytes.size());
+    device.UnmapMemory(buffer);
+  }
+
+  IRenderDevice& device;
+  BufferHandle buffer{};
+  std::vector<EntityID> entities;
+  std::vector<LightPage::Light> lights;
+};
+
 void BasicSceneProvider::PrepareFrame()
 {
+  if (!m_state)
+    return;
+  const State::Collection collection(*m_state);
   DiscoverCameras();
+  if (m_lights.storage)
+    m_lights.storage->Refresh(m_scene.Registry());
   for (const auto& page : m_pages)
   {
     auto& storage = *page.storage;
@@ -1092,58 +1206,34 @@ void BasicSceneProvider::PrepareFrame()
   }
 }
 
-struct LightStorage
-{
-  explicit LightStorage(IRenderDevice& device) : device(device) {}
-  ~LightStorage()
-  {
-    if (buffer) device.DestroyBuffer(buffer);
-  }
-
-  IRenderDevice& device;
-  BufferHandle buffer{};
-  ImportedRenderGraphBuffer::Desc desc{};
-  std::uint32_t count{};
-};
-
 static_assert(sizeof(LightPage::Light) == 64);
 
 void BasicSceneProvider::PrepareLights(IRenderDevice& device, RenderGraph& graph)
 {
-  std::vector<LightPage::Light> lights;
   const auto& registry = m_scene.Registry();
-  for (const auto entity : registry.view<Light>())
-  {
-    const auto& light = registry.get<Light>(entity);
-    if (!light.enabled || light.intensity <= 0 ||
-        (light.type != LightType::Directional && light.range <= 0))
-      continue;
-
-    const Mat4 world = SceneWorldMatrix(registry, entity);
-    if (lights.size() == LightPage::MaxLights)
-      throw std::invalid_argument("BasicSceneProvider supports at most " + std::to_string(LightPage::MaxLights) +
-                                  " enabled lights");
-    auto direction = -Vec3(world[2]);
-    const auto length = glm::length(direction);
-    direction = length > 0 ? direction / length : Vec3(0, 0, -1);
-    lights.push_back({Vec4(Vec3(world[3]), light.range), Vec4(direction, float(light.type)),
-        Vec4(light.color * light.intensity, 0),
-        {std::cos(glm::radians(light.innerAngle)), std::cos(glm::radians(light.outerAngle)), 0, 0}});
-  }
-
+  const auto lights = registry.view<Light>();
   if (lights.empty())
   {
     m_lights = {};
     return;
   }
+  if (lights.size() > LightPage::MaxLights)
+    throw std::invalid_argument("BasicSceneProvider supports at most " + std::to_string(LightPage::MaxLights) +
+                                " scene lights");
   auto storage = std::make_shared<LightStorage>(device);
-  const auto bytes = std::as_bytes(std::span(lights));
-  storage->desc = {bytes.size(), BufferUsage::Uniform};
+  // Reserve a slot even for an inactive light so it can be enabled live.
+  for (const auto entity : lights)
+  {
+    storage->entities.push_back(entity);
+    storage->lights.push_back(LightStorage::Pack(registry, entity));
+  }
+  const auto bytes = AsBytes(storage->lights);
   storage->buffer = device.CreateBuffer({
-      .size = bytes.size(), .usage = BufferUsage::Uniform, .initialData = bytes});
-  storage->count = static_cast<std::uint32_t>(lights.size());
+      .size = bytes.size(), .usage = BufferUsage::Uniform, .initialData = bytes,
+      .memory = {.requiredAccess = MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
   m_lights = {
-      .buffer = graph.Import("Scene lights", storage->desc, ImportedRenderGraphBuffer{storage->buffer}),
-      .count = storage->count, .storage = std::move(storage)};
+      .buffer = graph.Import("Scene lights", ImportedRenderGraphBuffer::Desc{bytes.size(), BufferUsage::Uniform},
+                             ImportedRenderGraphBuffer{storage->buffer}),
+      .count = static_cast<std::uint32_t>(storage->lights.size()), .storage = std::move(storage)};
 }
 }

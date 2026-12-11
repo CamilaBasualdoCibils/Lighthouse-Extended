@@ -17,9 +17,11 @@ public:
   bool RemoveScene(const Scene& scene);
   void Update(float) override;
   void Shutdown() noexcept override;
+private:
+  friend class IApplicationExtended;
+  void BeginFrame();
   void FinishFrame() noexcept;
 
-private:
   struct TrackedScene
   {
     Scene scene;

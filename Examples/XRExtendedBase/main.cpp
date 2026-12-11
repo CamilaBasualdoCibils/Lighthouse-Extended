@@ -110,10 +110,7 @@ class XRExtendedBase final : public IApplicationExtended
   }
 
 public:
-  void OnUpdateExtended(float) override
-  {
-    GetRenderer().Render();
-  }
+  void OnUpdateExtended(float) override {}
 };
 } // namespace
 

@@ -90,7 +90,6 @@ public:
       m_resolution = {size.width, size.height};
       PositionCamera(m_camera, m_resolution.x, m_resolution.y);
     }
-    GetRenderer().Render();
   }
 
 private:

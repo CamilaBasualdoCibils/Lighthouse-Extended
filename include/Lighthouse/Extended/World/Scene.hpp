@@ -33,6 +33,8 @@ public:
  }
  Entity CreateEntity(std::string name);
  const std::string& Name() const;
+ // Scene handles share one registry. Keep registry access on the application thread
+ // or serialize it externally. Resource jobs use independent snapshots.
  entt::registry& Registry() { return *entity_registry; }
  const entt::registry& Registry() const { return *entity_registry; }
 private:
