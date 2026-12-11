@@ -1,4 +1,55 @@
 #pragma once
+
+#include <entt/entity/registry.hpp>
+#include <unordered_map>
+
+namespace Lighthouse
+{
+using SceneImportEntityMapping = std::unordered_map<entt::entity, entt::entity>;
+
+namespace Detail
+{
+struct SceneImportComponentHooks
+{
+  entt::registry::common_type& (*createStorage)(entt::registry&, entt::id_type);
+  void (*remap)(void*, const SceneImportEntityMapping&);
+};
+
+bool RegisterSceneImportComponent(entt::id_type type, SceneImportComponentHooks hooks);
+
+template<class Component>
+constexpr auto SceneImportRemapper()
+{
+  using Remap = decltype(SceneImportComponentHooks::remap);
+  if constexpr (requires(Component& value, const SceneImportEntityMapping& mapping)
+                { RemapSceneImportReferences(value, mapping); })
+  {
+    return Remap{[](void* value, const SceneImportEntityMapping& mapping)
+    {
+      RemapSceneImportReferences(*static_cast<Component*>(value), mapping);
+    }};
+  }
+  else
+    return Remap{};
+}
+}
+
+// Entity::Add registers components automatically. Register components added
+// directly to an EnTT registry before importing them into a fresh registry.
+// Define RemapSceneImportReferences(Component&, const SceneImportEntityMapping&)
+// beside a component type that stores entity IDs.
+template<class Component>
+void RegisterSceneImportComponent()
+{
+  static const bool registered = Detail::RegisterSceneImportComponent(entt::type_id<Component>().index(), {
+      [](entt::registry& registry, entt::id_type id) -> entt::registry::common_type&
+      {
+        return registry.storage<Component>(id);
+      },
+      Detail::SceneImportRemapper<Component>()});
+  (void)registered;
+}
+}
 #ifdef LIGHTHOUSE_IMGUI
 #include <algorithm>
 #include <boost/describe/enum_to_string.hpp>

@@ -60,6 +60,46 @@ std::string Literal(const Value& value, ValueType type)
   return text.str();
 }
 
+std::string GenerateGpuParameterLoader(const MaterialModule& module)
+{
+  std::string source = R"(
+public interface IMaterialGpuResources
+{
+    uint4 ReadSlot(uint index);
+    float4 SampleTexture(uint2 reference, float2 uv);
+}
+
+public float2 ReadMaterialTextureUV<T : IMaterialGpuResources>(
+    T resources, uint firstSlot, uint textureSlot, float4 allUV)
+{
+    float4 row = asfloat(resources.ReadSlot(firstSlot + textureSlot + 1));
+    float4 col = asfloat(resources.ReadSlot(firstSlot + textureSlot + 2));
+    float2 uv = row.w > 0.5 ? allUV.zw : allUV.xy;
+    return float2(dot(row.xy, uv) + row.z, dot(col.xy, uv) + col.z);
+}
+
+public MaterialParameters ReadGpuMaterialParameters<T : IMaterialGpuResources>(
+    T resources, uint firstSlot, float4 allUV)
+{
+    MaterialParameters value;
+)";
+  constexpr std::string_view swizzles[] = {".x", ".xy", ".xyz", ""};
+  std::size_t slot = 0;
+  for (const auto& [name, parameter] : module.parameters)
+    source += "    value." + name + " = asfloat(resources.ReadSlot(firstSlot + " + std::to_string(slot++) +
+        "))" + std::string(swizzles[static_cast<std::size_t>(parameter.type)]) + ";\n";
+
+  const auto layout = module.GetGpuLayout();
+  std::size_t index = 0;
+  for (const auto& [name, definition] : module.textureParameters)
+  {
+    const auto offset = std::to_string(layout.TextureSlot(index++));
+    source += "    value.texture_" + name + " = resources.SampleTexture(resources.ReadSlot(firstSlot + " +
+        offset + ").xy, ReadMaterialTextureUV(resources, firstSlot, " + offset + ", allUV));\n";
+  }
+  return source + "    return value;\n}\n";
+}
+
 struct GraphCompiler
 {
   const MaterialSystem& system;
@@ -290,7 +330,7 @@ MaterialModule MaterialCompiler::Compile(const MaterialSystem& system,
         Literal(*texture.fallback, ValueType::Float4);
       source += "    public float4 texture_" + name + ";\n";
     }
-    source += "};\n" + compiler.helpers;
+    source += "};\n" + GenerateGpuParameterLoader(result) + compiler.helpers;
     source += "public " + type.resultType + " EvaluateMaterial(" +
         domain.contextType + " context, MaterialParameters parameters)\n{\n" +
         compiler.evaluate + "    " + model.inputType + " inputs;\n";

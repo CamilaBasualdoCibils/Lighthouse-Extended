@@ -1,5 +1,6 @@
 #include <Lighthouse/Extended/Rendering/Materials/MaterialConversionBuilder.hpp>
 #include <Lighthouse/Extended/Rendering/Materials/MaterialSystem.hpp>
+#include <set>
 
 namespace Lighthouse::Extended::Materials
 {
@@ -78,6 +79,35 @@ Material MaterialConversionBuilder::Build() &&
   for (const auto& [name, pin] : m_destinationModel.inputs)
     if (!pin.defaultValue && !m_material.graph.outputs.contains(name))
       throw std::invalid_argument("Missing required Unlit output '" + name + "'");
+  std::set<std::string_view> usedNodes, usedParameters, usedTextures;
+  const auto visit = [&](const auto& self, const Binding& binding) -> void
+  {
+    if (const auto* parameter = std::get_if<ParameterReference>(&binding))
+      usedParameters.insert(parameter->name);
+    if (const auto* output = std::get_if<NodeOutput>(&binding))
+    {
+      const auto& node = m_material.graph.Nodes().at(output->node);
+      if (!usedNodes.insert(output->node).second)
+        return;
+      if (node.textureParameter)
+        usedTextures.insert(*node.textureParameter);
+      for (const auto& [name, input] : node.inputs)
+        self(self, input);
+    }
+  };
+  for (const auto& [name, binding] : m_material.graph.outputs)
+    visit(visit, binding);
+
+  // Keep the graph entries referenced by the new output bindings, including
+  // every dependency of a reachable node.
+  std::erase_if(m_material.parameters, [&](const auto& entry) { return !usedParameters.contains(entry.first); });
+  std::erase_if(m_material.textureParameters, [&](const auto& entry) { return !usedTextures.contains(entry.first); });
+  std::vector<std::string> unused;
+  for (const auto& [id, node] : m_material.graph.Nodes())
+    if (!usedNodes.contains(id))
+      unused.push_back(id);
+  for (const auto& id : unused)
+    m_material.graph.RemoveNode(id);
   return std::move(m_material);
 }
 } // namespace Lighthouse::Extended::Materials

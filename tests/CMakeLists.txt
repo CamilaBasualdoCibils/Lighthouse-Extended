@@ -27,10 +27,19 @@ if(TARGET Lighthouse::OpenGLBackend OR TARGET Lighthouse::VulkanBackend)
             target_link_libraries(LighthouseExtendedGraphMaterialDrawTests PRIVATE Lighthouse::${backend}Backend)
             target_compile_definitions(LighthouseExtendedGraphMaterialDrawTests PRIVATE
                 LIGHTHOUSE_TEST_${backend_upper})
-            add_test(NAME LighthouseExtendedGraphMaterialDraw${backend}
-                COMMAND LighthouseExtendedGraphMaterialDrawTests ${backend})
-            add_test(NAME LighthouseExtendedForwardDraw${backend}
-                COMMAND LighthouseExtendedGraphMaterialDrawTests ${backend} Forward)
+            add_test(NAME LighthouseExtendedResourcePrimitives${backend}
+                COMMAND LighthouseExtendedGraphMaterialDrawTests ${backend} ResourcePrimitives)
+            if(backend STREQUAL "Vulkan")
+                add_test(NAME LighthouseExtendedGraphMaterialDrawVulkan
+                    COMMAND LighthouseExtendedGraphMaterialDrawTests Vulkan)
+                add_test(NAME LighthouseExtendedForwardDrawVulkan
+                    COMMAND LighthouseExtendedGraphMaterialDrawTests Vulkan Forward)
+                add_test(NAME LighthouseExtendedTextureResolver
+                    COMMAND LighthouseExtendedGraphMaterialDrawTests Vulkan TextureResolver)
+            else()
+                add_test(NAME LighthouseExtendedRejectsNonBindlessOpenGL
+                    COMMAND LighthouseExtendedGraphMaterialDrawTests OpenGL RejectExtended)
+            endif()
         endif()
     endforeach()
 endif()

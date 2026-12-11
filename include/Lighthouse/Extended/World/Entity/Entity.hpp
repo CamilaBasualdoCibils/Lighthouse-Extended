@@ -14,11 +14,12 @@ public:
     Entity() = default;
 
     template <typename Component, typename... Args>
-    Component& Add(Args&&... args) {
+    decltype(auto) Add(Args&&... args) {
         auto registry = m_registry.lock();
         if (!registry || !registry->valid(m_entity)) {
             throw std::logic_error("Cannot add a component to an invalid entity");
         }
+        RegisterSceneImportComponent<Component>();
         return registry->emplace_or_replace<Component>(m_entity, std::forward<Args>(args)...);
     }
      template <typename Component>

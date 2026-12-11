@@ -16,7 +16,7 @@ struct LightPage
     Vec4 radiance;
     Vec4 cone;
   };
-  static constexpr std::uint32_t MaxLights = 256;
+  static constexpr std::uint32_t MaxLights = 2048;
 
   RenderGraphResource buffer{kInvalidGraphResource};
   std::uint32_t count{};

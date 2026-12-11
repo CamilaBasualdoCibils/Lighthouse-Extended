@@ -83,7 +83,9 @@ float4 ForwardPS([[vk::location(0)]] float2 uv : TEXCOORD0,
     SurfaceContext context;
     context.Position = position;
     context.UV = uv;
-    SurfaceLitResult surface = EvaluateMaterial(context, LoadParameters(textureUV));
+    ForwardMaterialResources resources;
+    uint firstSlot = materialOffsets[EESG_draw.index];
+    SurfaceLitResult surface = EvaluateMaterial(context, ReadGpuMaterialParameters(resources, firstSlot, textureUV));
     float3 color = surface.Emissive;
 #if LIGHTHOUSE_FORWARD_LIGHT_COUNT > 0
     float3 toView = normalize(camera.position.xyz - position);
@@ -92,7 +94,11 @@ float4 ForwardPS([[vk::location(0)]] float2 uv : TEXCOORD0,
         faceNormal = -faceNormal;
     float3 normal = normalize(dot(vertexNormal, vertexNormal) > 0.0 ? vertexNormal : faceNormal);
 
-    normal = ApplyNormalMap(normal, surface.TangentNormal, position, NormalCoordinates(textureUV));
+    float2 normalUV = textureUV.xy;
+#ifdef LIGHTHOUSE_FORWARD_NORMAL_SLOT
+    normalUV = ReadMaterialTextureUV(resources, firstSlot, LIGHTHOUSE_FORWARD_NORMAL_SLOT, textureUV);
+#endif
+    normal = ApplyNormalMap(normal, surface.TangentNormal, position, normalUV);
 
     for (uint i = 0; i < LIGHTHOUSE_FORWARD_LIGHT_COUNT; ++i)
     {

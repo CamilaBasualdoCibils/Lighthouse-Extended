@@ -46,8 +46,8 @@ public:
                                          std::optional<TextureLoadOptions> textureOptions = {},
                                          std::optional<TextureColorSpace> colorSpace = {});
 
-  // Creating a handle never performs file IO. Resolve decodes its pixels on demand.
-  ImageData Resolve() const;
+  // CPU pixel decoding. Use ResourceResolver for GPU residency.
+  ImageData Decode() const;
   SamplerDesc GetSampler() const
   {
     return std::visit([](const auto& source) { return source.sampler; }, GetSource());

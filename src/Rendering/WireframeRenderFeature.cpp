@@ -3,6 +3,7 @@
 #include <Lighthouse/Extended/EmbeddedResources.hpp>
 #include <Lighthouse/Extended/Rendering/Shaders/SlangCompiler.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 
@@ -32,9 +33,9 @@ public:
     if (m_vertex) m_device.DestroyModule(m_vertex);
   }
 
-  void Initialize(std::size_t drawCount, std::size_t viewCount)
+  void Initialize(std::size_t pageCount, std::size_t viewCount)
   {
-    if (!drawCount || !viewCount)
+    if (!pageCount || !viewCount)
       return;
     const Extended::SlangSource source{
         "wireframe_scene", ExtendedEmbedded::ReadText("wireframe/Scene.slang")};
@@ -63,8 +64,8 @@ public:
       camera.buffer = m_device.CreateBuffer({
           .size = sizeof(Mat4), .usage = BufferUsage::Uniform,
           .memory = {.requiredAccess = MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
-      camera.sets.reserve(drawCount);
-      for (std::size_t i = 0; i < drawCount; ++i)
+      camera.sets.reserve(pageCount);
+      for (std::size_t i = 0; i < pageCount; ++i)
         camera.sets.push_back(m_device.CreateDescriptorSet({m_setLayout}));
     }
   }
@@ -88,20 +89,35 @@ public:
     std::size_t setIndex = 0;
     for (const auto& page : pages)
     {
-      commands.BindVertexBuffer(buffer(page.vertices), sizeof(MeshPage::Vertex));
-      commands.BindIndexBuffer(buffer(page.wireIndices));
+      BufferHandle boundVertices{}, boundIndices{};
+      const auto set = camera.sets[setIndex++];
+      const std::array writes{
+          DescriptorWrite{.binding = 0, .resource = DescriptorBufferInfo{camera.buffer}},
+          DescriptorWrite{.binding = 1, .resource = DescriptorBufferInfo{buffer(page.instances)}},
+          DescriptorWrite{.binding = 2, .resource = DescriptorBufferInfo{buffer(page.transforms)}}};
+      m_device.UpdateDescriptorSet(set, writes);
+      commands.BindDescriptorSet(0, set);
       for (std::uint32_t i = 0; i < page.draws.size(); ++i)
       {
         const auto& draw = page.draws[i];
-        const auto set = camera.sets[setIndex++];
-        const std::array writes{
-            DescriptorWrite{.binding = 0, .resource = DescriptorBufferInfo{camera.buffer}},
-            DescriptorWrite{.binding = 1, .resource = DescriptorBufferInfo{buffer(page.instances)}},
-            DescriptorWrite{.binding = 2, .resource = DescriptorBufferInfo{buffer(page.transforms)}}};
-        m_device.UpdateDescriptorSet(set, writes);
-        commands.BindDescriptorSet(0, set);
+        const auto* mesh = MeshPage::Draw::TryGet(draw.wireGeometry);
+        if (draw.wireGeometry.valid() && !mesh)
+          continue;
+        const auto vertexBuffer = mesh ? mesh->vertices : buffer(page.vertices);
+        const auto indexBuffer = mesh ? mesh->wireIndices : buffer(page.wireIndices);
+        if (boundVertices != vertexBuffer)
+        {
+          commands.BindVertexBuffer(vertexBuffer, sizeof(MeshPage::Vertex));
+          boundVertices = vertexBuffer;
+        }
+        if (boundIndices != indexBuffer)
+        {
+          commands.BindIndexBuffer(indexBuffer);
+          boundIndices = indexBuffer;
+        }
         commands.SetDrawIndex(i);
-        commands.DrawIndexedRange(draw.indexCount * 2, draw.firstIndex * 2, 0);
+        commands.DrawIndexedRange(mesh ? mesh->wireIndexCount : draw.indexCount * 2,
+                                  mesh ? 0 : draw.firstIndex * 2, 0);
       }
     }
   }
@@ -127,15 +143,18 @@ RenderFeatureResult WireframeRenderFeature::BuildGraph(RenderFeatureBuildContext
   RenderFeatureResult result;
   auto& colors = result.outputs[ColorOutput];
   const auto pages = GetSceneProvider().BuildGraph({context.graph});
-  std::size_t drawCount = 0;
+  std::size_t pageCount = 0;
   for (const auto& page : pages)
   {
-    if (!page.draws.empty() && page.wireIndices == kInvalidGraphResource)
+    if (page.draws.empty())
+      continue;
+    if (page.wireIndices == kInvalidGraphResource &&
+        std::ranges::any_of(page.draws, [](const auto& draw) { return !draw.wireGeometry.valid(); }))
       throw std::logic_error("Wireframe requires a SceneMeshView with wire indices enabled");
-    drawCount += page.draws.size();
+    ++pageCount;
   }
   auto draw = std::make_shared<WireframeDraw>(context.device);
-  draw->Initialize(drawCount, context.family.views.size());
+  draw->Initialize(pageCount, context.family.views.size());
 
   for (std::size_t i = 0; i < context.family.views.size(); ++i)
   {
@@ -154,8 +173,12 @@ RenderFeatureResult WireframeRenderFeature::BuildGraph(RenderFeatureBuildContext
             if (page.draws.empty())
               continue;
             auto& wire = data.pages.emplace_back(page);
-            wire.vertices = builder.Read(wire.vertices);
-            wire.wireIndices = builder.Read(wire.wireIndices);
+            if (wire.geometryUploads != kInvalidGraphResource)
+              builder.Read(wire.geometryUploads);
+            if (wire.vertices != kInvalidGraphResource)
+              wire.vertices = builder.Read(wire.vertices);
+            if (wire.wireIndices != kInvalidGraphResource)
+              wire.wireIndices = builder.Read(wire.wireIndices);
             wire.instances = builder.Read(wire.instances);
             wire.transforms = builder.Read(wire.transforms);
           }

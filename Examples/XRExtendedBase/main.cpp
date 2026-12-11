@@ -181,14 +181,16 @@ int main(int argc, char** argv)
 
 
   const std::string_view api = argc > 1 ? argv[1] : "";
+  if (api == "opengl")
+  {
+    std::cerr << "This Lighthouse Extended example requires Vulkan bindless rendering. OpenGL is unavailable.\n";
+    return 2;
+  }
   Config config;
+  config.graphics.requirements.Require(GraphicsFeature::BindlessResources);
   config.name = "XRExtendedBase";
   config.AddIOBackend<GLFWBackend>();
   config.AddIOBackend<OpenXRBackend>();
-#ifdef LIGHTHOUSE_XR_EXTENDED_OPENGL
-  if (api == "opengl")
-    config.AddRenderBackend<OpenGLBackend>();
-#endif
 #ifdef LIGHTHOUSE_XR_EXTENDED_VULKAN
   if (api == "vulkan" || api.empty())
     config.AddRenderBackend<VulkanBackend>();

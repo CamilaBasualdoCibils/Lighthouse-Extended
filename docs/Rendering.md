@@ -215,3 +215,20 @@ nodes:
 A sample node produces a `float4` result. Texture assignment updates the
 descriptor while preserving the compiled graph. Graph texture bindings use
 UV sets 0 and 1, including each binding's scale, rotation, and offset.
+
+## Vulkan bindless materials
+
+The Extended renderer currently requires Vulkan with descriptor indexing.
+Engine OpenGL applications remain supported. The Extended OpenGL bindless
+implementation is pending native-driver verification.
+
+Forward and Unlit share a device-scoped texture resolver, bindless texture
+table, and GPU material parameter storage. Draws carry material offsets rather
+than texture descriptor sets. A page/view uses a single pass binding for
+the camera, scene buffers, and material offsets. Texture descriptors are
+registered by the resolver and shared across the features and eyes.
+
+The resolver's upload pass records resource copies and transitions. Rendering
+skips material draws while their futures are pending. A material update
+publishes a new parameter allocation after its upload retires. The compiled
+graph and existing pipeline stay valid.

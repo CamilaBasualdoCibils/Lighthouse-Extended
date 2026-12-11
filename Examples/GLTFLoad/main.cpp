@@ -55,11 +55,14 @@ int main(int argc, char** argv)
         .name = "Lighthouse Extended glTF Load Example",
         .graphics = {.selection = Lighthouse::BackendSelection::FirstAvailable},
     };
-#ifdef GLTF_EXAMPLE_OPENGL
-    config.AddRenderBackend<Lighthouse::OpenGLBackend>();
-#endif
+  config.graphics.requirements.Require(Lighthouse::GraphicsFeature::BindlessResources);
 #ifdef GLTF_EXAMPLE_VULKAN
     config.AddRenderBackend<Lighthouse::VulkanBackend>();
 #endif
-    return Lighthouse::Run<GLTFLoadExample>(config);
+    if (config.graphics.backends.empty())
+  {
+    std::cerr << "This Lighthouse Extended example requires a build with Vulkan bindless rendering.\n";
+    return 2;
+  }
+  return Lighthouse::Run<GLTFLoadExample>(config);
 }

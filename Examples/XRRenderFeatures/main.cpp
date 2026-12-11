@@ -48,6 +48,8 @@ namespace
 using namespace Lighthouse;
 
 constexpr float eyeHeight = 1.65f;
+constexpr float walkSpeed = 1.8f;
+constexpr float stickDeadZone = 0.2f;
 
 class CardStencilView final : public IRenderView
 {
@@ -545,6 +547,31 @@ class XRRenderFeatures final : public IApplicationExtended
     bool pressed{};
   };
 
+  Vec3 TrackingOrigin() const
+  {
+    return worldOffset + Vec3(0, eyeHeight, 0);
+  }
+
+  void UpdateLocomotion(const Quat& orientation, float deltaTime)
+  {
+    const auto direction = orientation * Vec3(0, 0, -1);
+    const Vec3 horizontal{direction.x, 0, direction.z};
+    if (glm::dot(horizontal, horizontal) > 0.0001f)
+      walkForward = glm::normalize(horizontal);
+
+    if (!move->IsActive() || !std::isfinite(deltaTime) || deltaTime <= 0)
+      return;
+    const auto stick = move->GetAxis2D();
+    const auto magnitude = glm::length(stick);
+    if (!std::isfinite(magnitude) || magnitude <= stickDeadZone)
+      return;
+
+    const auto strength = (std::min(magnitude, 1.0f) - stickDeadZone) / (1.0f - stickDeadZone);
+    const auto right = glm::cross(walkForward, Vec3(0, 1, 0));
+    worldOffset += (right * stick.x + walkForward * stick.y) *
+                   (walkSpeed * strength * std::min(deltaTime, 0.05f) / magnitude);
+  }
+
 #ifdef LIGHTHOUSE_IMGUI
   void UpdateWristPanel(const XRView& xr,
                         std::span<const XRProjectionView> eyes)
@@ -576,7 +603,7 @@ class XRRenderFeatures final : public IApplicationExtended
     }
     right = glm::normalize(right);
     const Vec3 up = glm::cross(normal, right);
-    const Vec3 world = center + Vec3(0, eyeHeight, 0);
+    const Vec3 world = center + TrackingOrigin();
     wristPose = Mat4(Vec4(right * 0.23f, 0), Vec4(up * 0.104f, 0),
                      Vec4(normal, 0), Vec4(world, 1));
   }
@@ -673,7 +700,7 @@ class XRRenderFeatures final : public IApplicationExtended
         continue;
       }
 
-      const Vec3 position = grip.position + Vec3(0, eyeHeight, 0);
+      const Vec3 position = grip.position + TrackingOrigin();
       if (marker.GetPos() != position || marker.GetRot() != grip.orientation ||
           marker.GetScale() != Vec3(0.075f))
       {
@@ -690,7 +717,7 @@ class XRRenderFeatures final : public IApplicationExtended
       {
         const auto& aim = hand.aim->GetPose();
         const auto& ray = current(aim) ? aim : grip;
-        hand.held = PickPanel(ray.position + Vec3(0, eyeHeight, 0),
+        hand.held = PickPanel(ray.position + TrackingOrigin(),
                               ray.orientation * Vec3(0, 0, -1));
         if (hand.held)
           hand.grabOffset = glm::inverse(gripMatrix) *
@@ -736,7 +763,7 @@ class XRRenderFeatures final : public IApplicationExtended
     const Vec3 right = glm::cross(forward, Vec3(0, 1, 0));
     for (std::size_t i = 0; i < panels.size(); ++i)
     {
-      const auto center = position + Vec3(0, eyeHeight - 0.22f, 0) +
+      const auto center = position + TrackingOrigin() + Vec3(0, -0.22f, 0) +
                           forward * 0.8f +
                           right * (static_cast<float>(i) - 1) * 0.4f;
       panels[i].Get<Transform>().SetMatrix(
@@ -776,6 +803,10 @@ class XRRenderFeatures final : public IApplicationExtended
   std::array<Entity, 3> panels;
   std::vector<std::shared_ptr<IInputDevice>> devices;
   TrackedObjectsView* interactionMeshes{};
+  std::shared_ptr<InputAction> move;
+  Vec3 worldOffset{0};
+  Vec3 walkForward{0, 0, -1};
+  float frameDelta{};
   bool placed{};
   RenderViewFamily frameViews;
   std::array<Mat4, 3> cardTransforms{Mat4(0), Mat4(0), Mat4(0)};
@@ -831,9 +862,28 @@ class XRRenderFeatures final : public IApplicationExtended
      auto scene =
         Resource::LoadScene(
             "/home/camila/Downloads/sponza/main_sponza/NewSponza_Main_glTF_003.gltf",
-            SceneLoadOptions{.textureOptions = TextureLoadOptions{.maxResolution = 512}})
+            SceneLoadOptions{.textureOptions = TextureLoadOptions{.maxResolution = 256}})
+            .GetDefaultScene(); 
+auto curtains =
+        Resource::LoadScene(
+            "/home/camila/Downloads/sponza/pkg_a_curtains/NewSponza_Curtains_glTF.gltf",
+            SceneLoadOptions{.textureOptions = TextureLoadOptions{.maxResolution = 256}})
+            .GetDefaultScene(); 
+            auto ivy =
+        Resource::LoadScene(
+            "/home/camila/Downloads/sponza/pkg_b_ivy/NewSponza_IvyGrowth_glTF.gltf",
+            SceneLoadOptions{.textureOptions = TextureLoadOptions{.maxResolution = 256}})
+            .GetDefaultScene(); 
+            auto trees =
+        Resource::LoadScene(
+            "/home/camila/Downloads/sponza/pkg_c_trees/NewSponza_CypressTree_glTF.gltf",
+            SceneLoadOptions{.textureOptions = TextureLoadOptions{.maxResolution = 256}})
             .GetDefaultScene(); 
 
+           
+            scene.Import(curtains);
+            scene.Import(ivy);
+            scene.Import(trees);
     auto origin = scene.CreateEntity("Courtyard origin");
     auto& root = origin.Add<Transform>();
     // Center of the courtyard opening at floor height, after the glTF node
@@ -890,6 +940,9 @@ class XRRenderFeatures final : public IApplicationExtended
                            InputControl::Axis(XRControl::Trigger));
       }
     }
+    move = input->AddAction("Left thumbstick movement", InputActionType::Axis2D);
+    if (controllers[0])
+      move->Bind(controllers[0], InputControl::Axis2D(XRControl::Thumbstick));
     input->SetEnabled(true);
     courtyardMeshes->SetScene(device, scene);
     forwardLights.SetScene(device, scene);
@@ -911,6 +964,10 @@ class XRRenderFeatures final : public IApplicationExtended
           if (family.active)
           {
             GetInputSystem().Update();
+            const auto& head = projections.front().projection.pose;
+            if (head.orientationValid)
+              UpdateLocomotion(head.orientation, frameDelta);
+            frameDelta = 0;
             UpdateInteraction(*xr, projections);
             // PrepareFrame runs after the composer retires the previous frame.
             interactionMeshes->UpdateTransforms();
@@ -934,8 +991,9 @@ class XRRenderFeatures final : public IApplicationExtended
               const auto& eye = projections[i].projection;
               // OpenXR LOCAL starts at head height. Place it above the
               // courtyard floor.
-              view.view = eye.GetViewMatrix() *
-                          glm::translate(Mat4(1), Vec3(0, -eyeHeight, 0));
+              const auto origin = TrackingOrigin();
+              view.view = eye.GetViewMatrix() * glm::translate(Mat4(1), -origin);
+              view.cameraPosition = eye.pose.position + origin;
               view.projection = eye.GetProjectionMatrix(0.05f, 100.f);
             }
             family.views.push_back(view);
@@ -1046,8 +1104,9 @@ class XRRenderFeatures final : public IApplicationExtended
   }
 
 public:
-  void OnUpdate([[maybe_unused]] float deltaTime) override
+  void OnUpdate(float deltaTime) override
   {
+    frameDelta = deltaTime;
     auto& composer = GetComposer();
 #ifdef LIGHTHOUSE_IMGUI
     if (deltaTime > 0.001f && std::isfinite(deltaTime))
@@ -1074,14 +1133,16 @@ int main(int argc, char** argv)
 {
 
   const std::string_view api = argc > 1 ? argv[1] : "";
+  if (api == "opengl")
+  {
+    std::cerr << "This Lighthouse Extended example requires Vulkan bindless rendering. OpenGL is unavailable.\n";
+    return 2;
+  }
   Config config;
+  config.graphics.requirements.Require(GraphicsFeature::BindlessResources);
   config.name = "XRRenderFeatures";
   config.AddIOBackend<GLFWBackend>();
   config.AddIOBackend<OpenXRBackend>();
-#ifdef LIGHTHOUSE_XR_RENDER_FEATURE_OPENGL
-  if (api == "opengl")
-    config.AddRenderBackend<OpenGLBackend>();
-#endif
 #ifdef LIGHTHOUSE_XR_RENDER_FEATURE_VULKAN
   if (api == "vulkan" || api.empty())
     config.AddRenderBackend<VulkanBackend>();

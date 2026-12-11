@@ -1,36 +1,33 @@
 #include <Lighthouse/Extended/Rendering/Feature/Unlit/UnlitRenderFeature.hpp>
+
 #include <Lighthouse/Extended/EmbeddedResources.hpp>
-#include "MaterialTextureBindings.hpp"
+#include <Lighthouse/Extended/Rendering/Resources/BindlessResourceTable.hpp>
+#include <Lighthouse/Extended/Rendering/Resources/ResourceResolver.hpp>
 #include <Lighthouse/Extended/Rendering/Shaders/SlangCompiler.hpp>
-#include <Lighthouse/Engine/Rendering/RenderMesh.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
-#include <type_traits>
 
 namespace Lighthouse
 {
 namespace
 {
+namespace Graph = Extended::Materials;
 constexpr auto colorFormat = ImageFormat::RGBA8Srgb;
 constexpr auto depthFormat = ImageFormat::Depth32;
 
-namespace Graph = Extended::Materials;
-constexpr std::uint32_t textureBinding = 3;
-constexpr std::uint32_t graphParameterBinding = 4;
-constexpr std::uint32_t baseColorBinding = 5;
-
-Vec4 BaseColor(const MaterialHandle& material)
+MaterialAsset LegacyAsset(const MaterialHandle& material)
 {
   if (material)
   {
     const auto source = material.GetSource();
     if (const auto* gltf = std::get_if<GLTFMaterial>(&source))
-      return gltf->asset->materials.at(gltf->material).baseColorFactor;
+      return gltf->asset->materials.at(gltf->material);
     if (const auto* owned = std::get_if<OwnedMaterial>(&source))
-      return owned->data.baseColorFactor;
+      return owned->data;
   }
-  return Vec4(1);
+  return {};
 }
 
 TextureHandle BaseColorTexture(const MaterialHandle& material)
@@ -44,426 +41,303 @@ TextureHandle BaseColorTexture(const MaterialHandle& material)
   return {};
 }
 
-struct ScenePipeline
+struct Pipeline
 {
-  explicit ScenePipeline(IRenderDevice& device) : device(device) {}
-  ~ScenePipeline()
+  explicit Pipeline(IRenderDevice& device) : device(device) {}
+  ~Pipeline()
   {
-    if (pipeline) device.DestroyPipeline(pipeline);
+    if (handle) device.DestroyPipeline(handle);
     if (layout) device.DestroyPipelineLayout(layout);
-    if (setLayout) device.DestroyDescriptorSetLayout(setLayout);
     if (fragment) device.DestroyModule(fragment);
   }
 
   IRenderDevice& device;
-  GraphicsPipelineHandle pipeline{};
-  PipelineLayoutHandle layout{};
-  DescriptorSetLayoutHandle setLayout{};
   ShaderModuleHandle fragment{};
+  PipelineLayoutHandle layout{};
+  GraphicsPipelineHandle handle{};
 };
 
-struct SceneDraw
+class UnlitDraw
 {
-  struct DrawBinding
+public:
+  UnlitDraw(IRenderDevice& device, std::shared_ptr<ResourceResolver> resolver)
+      : m_device(device), m_resolver(std::move(resolver)) {}
+  ~UnlitDraw()
   {
-    DescriptorSetHandle set{};
-    BufferHandle parameters{};
-    std::uint64_t materialRevision{};
-  };
-  struct Camera
-  {
-    BufferHandle buffer{};
-    std::vector<DrawBinding> draws;
-  };
-  struct DrawState
-  {
-    const ScenePipeline* pipeline;
-    MaterialHandle material;
-    std::shared_ptr<const Graph::MaterialInstance> instance;
-    std::uint64_t texture{};
-  };
-  struct SampledTexture
-  {
-    ImportedRenderGraphImage image{};
-    ImportedRenderGraphImage::Desc desc{};
-    SamplerHandle sampler{};
-    bool generateMipmaps{};
-  };
-  using TextureImages = std::map<std::uint64_t, RenderGraphResource>;
-
-  explicit SceneDraw(IRenderDevice& renderDevice) : device(renderDevice), graphTextures(renderDevice) {}
-  ~SceneDraw()
-  {
-    for (const auto& camera : cameras)
+    for (auto& camera : m_cameras)
     {
-      for (const auto& draw : camera.draws)
+      for (auto& draw : camera.pages)
       {
-        if (draw.set) device.DestroyDescriptorSet(draw.set);
-        if (draw.parameters) device.DestroyBuffer(draw.parameters);
+        if (draw.set) m_device.DestroyDescriptorSet(draw.set);
+        if (draw.offsets) m_device.DestroyBuffer(draw.offsets);
       }
-      if (camera.buffer) device.DestroyBuffer(camera.buffer);
+      if (camera.buffer) m_device.DestroyBuffer(camera.buffer);
     }
-    for (const auto& [id, texture] : textures)
-    {
-      if (texture.sampler) device.DestroySampler(texture.sampler);
-      if (texture.image.viewHandle) device.DestroyImageView(texture.image.viewHandle);
-      if (texture.image.handle) device.DestroyImage(texture.image.handle);
-    }
-    texturedPipeline.reset();
-    solidPipeline.reset();
-    graphPipelines.clear();
-    if (vertex) device.DestroyModule(vertex);
+    m_pipelines.clear();
+    if (m_setLayout) m_device.DestroyDescriptorSetLayout(m_setLayout);
+    if (m_vertex) m_device.DestroyModule(m_vertex);
   }
 
-  std::unique_ptr<ScenePipeline> CreatePipeline(const Shader& shader, std::uint32_t parameterBinding,
-                                                bool textured = false, const Graph::TextureParameterDefinitions& textures = {})
+  void Initialize(const Graph::MaterialSystem& materials, std::span<const MeshPage> pages,
+                  std::size_t viewCount)
   {
-    auto result = std::make_unique<ScenePipeline>(device);
-    result->fragment = device.CreateShaderModule(shader);
+    if (viewCount == 0)
+      return;
     DescriptorSetLayoutDesc bindings{.bindings = {
         {.binding = 0, .type = DescriptorType::UniformBuffer, .stages = ShaderStageFlags::Vertex},
         {.binding = 1, .type = DescriptorType::StorageBuffer, .stages = ShaderStageFlags::Vertex},
-        {.binding = 2, .type = DescriptorType::StorageBuffer, .stages = ShaderStageFlags::Vertex}}};
-    bindings.bindings.push_back({.binding = parameterBinding, .type = DescriptorType::UniformBuffer,
-                                 .stages = ShaderStageFlags::Fragment});
-    if (textured)
-      bindings.bindings.push_back({.binding = textureBinding, .type = DescriptorType::CombinedImageSampler,
-                                   .stages = ShaderStageFlags::Fragment});
-    MaterialTextureBindings::DeclareLayout(bindings, textures);
-    result->setLayout = device.CreateDescriptorSetLayout(bindings);
-    result->layout = device.CreatePipelineLayout({.sets = {result->setLayout}, .drawIndex = true});
-    result->pipeline = device.CreatePipeline({
-        .vertexShader = vertex,
-        .fragmentShader = result->fragment,
-        .vertexLayout = {
-            .bindings = {{.stride = sizeof(MeshPage::Vertex)}},
-            .attributes = {{.location = 0, .format = VertexFormat::Float3,
-                            .offset = offsetof(MeshPage::Vertex, position)},
-                           {.location = 1, .format = VertexFormat::Float2,
-                            .offset = offsetof(MeshPage::Vertex, uv)},
-                           {.location = 2, .format = VertexFormat::Float4, .offset = offsetof(MeshPage::Vertex, textureUV)}}},
-        .topology = PrimitiveTopology::TriangleList,
-        .colorFormats = {colorFormat},
-        .depthFormat = depthFormat,
-        .layout = result->layout,
-        .depthStencil = {.depthTest = true, .depthWrite = true}});
-    if (!result->pipeline)
-      throw std::runtime_error("Unlit pipeline creation failed");
-    return result;
-  }
-
-  const ScenePipeline& GraphPipeline(const Graph::MaterialSystem& materials,
-                                     const std::shared_ptr<const Graph::Material>& graph,
-                                     std::string_view entrySource, bool textured)
-  {
-    const auto key = std::pair(graph, textured);
-    if (const auto cached = graphPipelines.find(key); cached != graphPipelines.end())
-      return *cached->second;
-    auto module = materials.Compile(*graph);
-    if (module.domain != "lighthouse.surface" || module.shadingType != "lighthouse.unlit")
-      throw std::invalid_argument("Unlit render feature requires a Surface Unlit material");
-
-    // One float4 register per exposed value makes packing identical on both
-    // backends. This layout is private to the Unlit pass.
-    std::string source = "import lighthouse_surface;\nimport " + module.evaluation.name +
-        ";\n#define LIGHTHOUSE_GRAPH_FRAGMENT\n" + MaterialTextureBindings::Samplers(module.textureParameters) +
-        "struct UnlitParameters { float4 values[" +
-        std::to_string(std::max<std::size_t>(1, module.parameters.size()) + 2 * module.textureParameters.size()) +
-        "]; };\n[[vk::binding(4, 0)]] ConstantBuffer<UnlitParameters> parameters;\n"
-        "MaterialParameters LoadGraphParameters(float4 textureUV) { MaterialParameters value;\n";
-    std::size_t slot = 0;
-    constexpr std::string_view swizzles[] = {".x", ".xy", ".xyz", ""};
-    for (const auto& [name, parameter] : module.parameters)
-      source += "value." + name + " = parameters.values[" + std::to_string(slot++) +
-          "]" + std::string(swizzles[static_cast<std::size_t>(parameter.type)]) + ";\n";
-    source += MaterialTextureBindings::LoadSamples(module.textureParameters, std::max<std::size_t>(1, slot));
-    source += "return value; }\n";
-    if (textured)
-      source += "#define LIGHTHOUSE_GRAPH_TEXTURED\n";
-    source += entrySource;
-    module.dependencies.push_back(std::move(module.evaluation));
-    const auto fragment = Extended::CompileSlang({"unlit_graph_pass", std::move(source)},
-        ShaderStage::Fragment, "GraphPS", module.dependencies);
-    return *graphPipelines.emplace(key, CreatePipeline(fragment, graphParameterBinding, textured, module.textureParameters)).first->second;
-  }
-
-  static std::vector<Vec4> Pack(const Graph::MaterialInstance& instance)
-  {
-    std::vector<Vec4> data;
-    for (const auto& [name, definition] : instance.GetMaterial()->parameters)
-    {
-      Vec4 slot(0.0f);
-      std::visit([&](const auto& value)
-      {
-        if constexpr (std::is_same_v<std::decay_t<decltype(value)>, float>)
-          slot.x = value;
-        else
-          for (int component = 0; component < value.length(); ++component)
-            slot[component] = value[component];
-      }, instance.Get(name));
-      data.push_back(slot);
-    }
-    if (data.empty())
-      data.emplace_back(0.0f);
-    return data;
-  }
-
-  void ResolveTexture(const TextureHandle& source)
-  {
-    if (textures.contains(source.GetID()))
-      return;
-
-    auto pixels = source.Resolve();
-    if (pixels.format == ImageFormat::RGBA8)
-      pixels.format = ImageFormat::RGBA8Srgb;
-    auto& texture = textures.try_emplace(source.GetID()).first->second;
-    const auto desc = pixels.ToImageDesc();
-    texture.desc = {desc.width, desc.height, desc.format, desc.usage};
-    texture.image.handle = device.CreateImage(desc);
-    texture.image.viewHandle = device.CreateImageView(
-        {.image = texture.image.handle, .mipLevelCount = desc.mipLevels});
-    texture.image.layout = device.GetImageLayout(texture.image.handle);
-    texture.image.subresource.mipLevelCount = desc.mipLevels;
-    texture.generateMipmaps = pixels.generateMipmaps && desc.mipLevels > 1;
-    texture.sampler = device.CreateSampler(source.GetSampler());
-  }
-
-  void GenerateTextureMips()
-  {
-    std::unique_ptr<IRenderCommandList> commands;
-    for (auto& [id, texture] : textures)
-    {
-      if (!texture.generateMipmaps)
-        continue;
-      if (!commands)
-      {
-        commands = device.CreateCommandList(0);
-        commands->Begin();
-      }
-      commands->GenMipMaps({.image = texture.image.handle, .oldLayout = texture.image.layout});
-      texture.image.layout = ImageLayout::ShaderReadOnly;
-    }
-    if (commands)
-    {
-      commands->End();
-      auto& queue = *device.GetQueue(0);
-      queue.Submit(*commands);
-      queue.WaitIdle();
-    }
-  }
-
-  TextureImages ImportTextures(RenderGraph& graph) const
-  {
-    TextureImages images;
-    for (const auto& [id, texture] : textures)
-      images.emplace(id, graph.Import("Unlit base color texture", texture.desc, texture.image));
-    return images;
-  }
-
-  void CreateMaterialBindings(DrawBinding& binding, const DrawState& draw)
-  {
-    binding.set = device.CreateDescriptorSet({draw.pipeline->setLayout});
-    auto values = draw.instance ? Pack(*draw.instance) : std::vector{BaseColor(draw.material)};
-    if (draw.instance)
-    {
-      MaterialTextureBindings::AppendCoordinates(values, draw.material);
-      graphTextures.Bind(binding.set, draw.material);
-    }
-    const auto bytes = std::as_bytes(std::span(values));
-    binding.parameters = device.CreateBuffer({
-        .size = bytes.size(), .usage = BufferUsage::Uniform, .initialData = bytes,
-        .memory = {.requiredAccess = MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
-    binding.materialRevision = draw.material.GetRevision();
-    const DescriptorWrite write{.binding = draw.instance ? graphParameterBinding : baseColorBinding,
-        .resource = DescriptorBufferInfo{binding.parameters}};
-    device.UpdateDescriptorSet(binding.set, std::span(&write, 1));
-  }
-
-  void Initialize(std::span<const MeshPage> pages, std::size_t viewCount,
-                  const Graph::MaterialSystem& materials)
-  {
-    const Extended::SlangSource source{"unlit_scene", ExtendedEmbedded::ReadText("unlit/Scene.slang")};
+        {.binding = 2, .type = DescriptorType::StorageBuffer, .stages = ShaderStageFlags::Vertex},
+        {.binding = 3, .type = DescriptorType::StorageBuffer, .stages = ShaderStageFlags::Fragment},
+        {.binding = 5, .type = DescriptorType::StorageBuffer, .stages = ShaderStageFlags::Fragment}}};
+    m_setLayout = m_device.CreateDescriptorSetLayout(bindings);
+    const Extended::SlangSource shader{"unlit_scene", ExtendedEmbedded::ReadText("unlit/Scene.slang")};
     for (const auto& page : pages)
       for (const auto& draw : page.draws)
       {
-        if (!vertex)
-          vertex = device.CreateShaderModule(Extended::CompileSlang(source, ShaderStage::Vertex, "SceneVS"));
-        auto material = materials.GetUnlitMaterialInstance(draw.material);
-        auto instance = material.GetGraphInstance();
-        const auto texture = instance && instance->GetMaterial()->textureParameters.contains("baseColor")
-            ? TextureHandle{} : BaseColorTexture(material);
-        if (texture)
-          ResolveTexture(texture);
-        if (instance)
-        {
-          const auto& pipeline = GraphPipeline(materials, instance->GetMaterial(), source.source, bool(texture));
-          draws.push_back({&pipeline, std::move(material), std::move(instance), texture.GetID()});
-        }
-        else
-        {
-          auto& pipeline = texture ? texturedPipeline : solidPipeline;
-          if (!pipeline)
-          {
-            const auto fragment = Extended::CompileSlang(
-                source, ShaderStage::Fragment, texture ? "TexturePS" : "SolidPS");
-            pipeline = CreatePipeline(fragment, baseColorBinding, bool(texture));
-          }
-          draws.push_back({pipeline.get(), std::move(material), {}, texture.GetID()});
-        }
+        auto& object = m_objects.emplace_back();
+        object.material = draw.material;
+        object.source = draw.material;
+        object.material = materials.GetUnlitMaterialInstance(draw.material);
+        if (!object.material.GetGraphInstance())
+          object.material = LegacyMaterial(materials, object.source);
+        object.instance = object.material.GetGraphInstance();
+        if (!m_vertex)
+          m_vertex = m_device.CreateShaderModule(Extended::CompileSlang(shader, ShaderStage::Vertex, "SceneVS"));
+        object.pipeline = &GetPipeline(materials, object.instance->GetMaterial(), shader.source);
+        RequestMaterial(object);
       }
-    if (draws.empty())
+    if (!m_vertex)
       return;
 
-    GenerateTextureMips();
-    cameras.resize(viewCount);
-    for (auto& camera : cameras)
+    m_cameras.resize(viewCount);
+    for (auto& camera : m_cameras)
     {
-      camera.buffer = device.CreateBuffer({
-          .size = sizeof(Mat4),
-          .usage = BufferUsage::Uniform,
-          .memory = {.requiredAccess = MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
-      camera.draws.reserve(draws.size());
-      for (const auto& draw : draws)
-        CreateMaterialBindings(camera.draws.emplace_back(), draw);
+      camera.buffer = CreateUniform(sizeof(Mat4));
+      camera.pages.reserve(pages.size());
+      for (const auto& page : pages)
+      {
+        auto& binding = camera.pages.emplace_back();
+        binding.offsets = m_device.CreateBuffer({.size = page.draws.size() * sizeof(std::uint32_t),
+            .usage = BufferUsage::Storage,
+            .memory = {.requiredAccess = MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
+        binding.set = m_device.CreateDescriptorSet({m_setLayout});
+      }
     }
   }
 
-  void Write(BufferHandle buffer, std::span<const std::byte> data)
-  {
-    auto mapped = device.MapMemory(buffer);
-    std::memcpy(mapped.data(), data.data(), data.size());
-    device.FlushMappedMemoryRange(buffer, 0, data.size());
-    device.UnmapMemory(buffer);
-  }
-
   void Draw(IRenderCommandList& commands, FrameGraphPassResources& resources,
-            std::span<const MeshPage> pages, const TextureImages& images,
-            std::size_t eye, const Mat4& matrix)
+            std::span<const MeshPage> pages, std::size_t view, const Mat4& matrix,
+            const Graph::MaterialSystem& materials)
   {
-    if (draws.empty())
+    if (m_cameras.empty())
       return;
-    auto& camera = cameras[eye];
+    auto& camera = m_cameras.at(view);
     Write(camera.buffer, std::as_bytes(std::span(&matrix, 1)));
     const auto buffer = [&](RenderGraphResource id)
     {
       return resources.get<ImportedRenderGraphBuffer>(id).handle;
     };
-    std::size_t drawIndex = 0;
+    std::size_t objectIndex = 0;
+    std::size_t pageIndex = 0;
     for (const auto& page : pages)
     {
-      GraphicsPipelineHandle bound{};
-      for (std::uint32_t j = 0; j < page.draws.size(); ++j)
+      const auto pageStart = objectIndex;
+      auto& binding = camera.pages.at(pageIndex++);
+      std::vector<std::uint32_t> offsets(page.draws.size(), UINT32_MAX);
+      BufferHandle materialBuffer{};
+      for (std::uint32_t i = 0; i < page.draws.size(); ++i, ++objectIndex)
       {
-        const auto& draw = page.draws[j];
-        const auto& state = draws[drawIndex];
-        auto& binding = camera.draws[drawIndex++];
-        if (bound != state.pipeline->pipeline)
+        auto& object = m_objects[objectIndex];
+        if (!object.pipeline)
+          continue;
+        if (object.revision != object.source.GetRevision())
         {
-          bound = state.pipeline->pipeline;
+          if (!object.source.GetGraphInstance())
+            object.material = LegacyMaterial(materials, object.source);
+          RequestMaterial(object);
+        }
+        if (object.failed || object.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+          continue;
+        try
+        {
+          const auto& resolved = object.future.get();
+          materialBuffer = resolved.buffer;
+          offsets[i] = static_cast<std::uint32_t>(resolved.offset / Graph::MaterialGpuLayout::slotBytes);
+        }
+        catch (const std::exception&)
+        {
+          object.failed = true;
+        }
+      }
+      if (!materialBuffer)
+        continue;
+
+      Write(binding.offsets, std::as_bytes(std::span(offsets)));
+      const std::array writes{
+          DescriptorWrite{.binding = 0, .resource = DescriptorBufferInfo{camera.buffer}},
+          DescriptorWrite{.binding = 1, .resource = DescriptorBufferInfo{buffer(page.instances)}},
+          DescriptorWrite{.binding = 2, .resource = DescriptorBufferInfo{buffer(page.transforms)}},
+          DescriptorWrite{.binding = 3, .resource = DescriptorBufferInfo{materialBuffer}},
+          DescriptorWrite{.binding = 5, .resource = DescriptorBufferInfo{binding.offsets}}};
+      m_device.UpdateDescriptorSet(binding.set, writes);
+      GraphicsPipelineHandle bound{};
+      BufferHandle boundVertices{}, boundIndices{};
+      for (std::uint32_t i = 0; i < page.draws.size(); ++i)
+      {
+        if (offsets[i] == UINT32_MAX)
+          continue;
+        const auto& object = m_objects[pageStart + i];
+        if (bound != object.pipeline->handle)
+        {
+          bound = object.pipeline->handle;
           commands.BindPipeline(bound);
-          commands.BindVertexBuffer(buffer(page.vertices), sizeof(MeshPage::Vertex));
-          commands.BindIndexBuffer(buffer(page.indices));
+          boundVertices = {};
+          boundIndices = {};
+          commands.BindDescriptorSet(0, binding.set);
+          commands.BindDescriptorSet(1, m_resolver->GetTable().GetNativeTable().GetSet());
         }
-        const std::array writes{
-            DescriptorWrite{.binding = 0, .resource = DescriptorBufferInfo{camera.buffer}},
-            DescriptorWrite{.binding = 1, .resource = DescriptorBufferInfo{buffer(page.instances)}},
-            DescriptorWrite{.binding = 2, .resource = DescriptorBufferInfo{buffer(page.transforms)}}};
-        device.UpdateDescriptorSet(binding.set, writes);
-        if (state.instance && binding.materialRevision != state.material.GetRevision())
+        const auto& draw = page.draws[i];
+        const auto* mesh = MeshPage::Draw::TryGet(draw.geometry);
+        if (draw.geometry.valid() && !mesh)
+          continue;
+        const auto vertexBuffer = mesh ? mesh->vertices : buffer(page.vertices);
+        const auto indexBuffer = mesh ? mesh->indices : buffer(page.indices);
+        if (boundVertices != vertexBuffer)
         {
-          auto values = Pack(*state.instance);
-          MaterialTextureBindings::AppendCoordinates(values, state.material);
-          graphTextures.Bind(binding.set, state.material);
-          Write(binding.parameters, std::as_bytes(std::span(values)));
-          binding.materialRevision = state.material.GetRevision();
+          commands.BindVertexBuffer(vertexBuffer, sizeof(MeshPage::Vertex));
+          boundVertices = vertexBuffer;
         }
-        if (state.texture)
+        if (boundIndices != indexBuffer)
         {
-          const auto image = resources.get<ImportedRenderGraphImage>(images.at(state.texture)).viewHandle;
-          const DescriptorWrite texture{.binding = textureBinding,
-              .resource = DescriptorImageInfo{image, textures.at(state.texture).sampler}};
-          device.UpdateDescriptorSet(binding.set, std::span(&texture, 1));
+          commands.BindIndexBuffer(indexBuffer);
+          boundIndices = indexBuffer;
         }
-        commands.BindDescriptorSet(0, binding.set);
-        commands.SetDrawIndex(j);
-        commands.DrawIndexedRange(draw.indexCount, draw.firstIndex, 0);
+        commands.SetDrawIndex(i);
+        commands.DrawIndexedRange(mesh ? mesh->indexCount : draw.indexCount, mesh ? 0 : draw.firstIndex, 0);
       }
     }
   }
 
-  IRenderDevice& device;
-  MaterialTextureBindings graphTextures;
-  ShaderModuleHandle vertex{};
-  std::unique_ptr<ScenePipeline> solidPipeline, texturedPipeline;
-  std::map<std::uint64_t, SampledTexture> textures;
-  std::map<std::pair<std::shared_ptr<const Graph::Material>, bool>,
-           std::unique_ptr<ScenePipeline>> graphPipelines;
-  std::vector<DrawState> draws;
-  std::vector<Camera> cameras;
-};
-RenderFeatureResult BuildSceneGraph(RenderFeatureBuildContext& context,
-                                    SceneProvider& scene, const Graph::MaterialSystem& materials)
-{
-  RenderFeatureResult result;
-  auto& colors = result.outputs[UnlitRenderFeature::ColorOutput];
-  auto draw = std::make_shared<SceneDraw>(context.device);
-  const auto pages = scene.BuildGraph({context.graph});
-  draw->Initialize(pages, context.family.views.size(), materials);
-  const auto textures = draw->ImportTextures(context.graph);
-
-  for (std::size_t i = 0; i < context.family.views.size(); ++i)
+private:
+  BufferHandle CreateUniform(std::size_t size)
   {
-    const auto& view = context.family.views[i];
-    const auto size = view.resolution;
-    struct Pass
-    {
-      RenderGraphResource color, depth;
-      std::vector<MeshPage> pages;
-      SceneDraw::TextureImages textures;
-    };
-    const auto& pass = context.graph.AddPass<Pass>(
-        "Unlit",
-        [size, &pages, &textures](RenderGraph::Builder& builder, Pass& data)
-        {
-          data.pages = pages;
-          for (const auto& [id, texture] : textures)
-            data.textures.emplace(id, builder.Read(texture));
-          for (auto& page : data.pages)
-          {
-            page.vertices = builder.Read(page.vertices);
-            page.indices = builder.Read(page.indices);
-            page.instances = builder.Read(page.instances);
-            page.transforms = builder.Read(page.transforms);
-          }
-          data.color = builder.Write(builder.Create<RenderGraphImage>(
-              "Unlit color",
-              {size.x, size.y, colorFormat,
-               ImageUsage::Sampled | ImageUsage::ColorAttachment | ImageUsage::TransferSource}));
-          data.depth = builder.Write(builder.Create<RenderGraphImage>(
-              "Scene depth", {size.x, size.y, depthFormat, ImageUsage::DepthAttachment}));
-        },
-        [draw, frame = context.frame, size, i](const Pass& data,
-            FrameGraphPassResources& resources, RenderGraphExecutePassContext& execute)
-        {
-          auto& commands = *execute.commandList;
-          commands.BeginRendering({
-              .colorAttachment = resources.get<RenderGraphImage>(data.color).viewHandle,
-              .depthAttachment = resources.get<RenderGraphImage>(data.depth).viewHandle,
-              .clearColor = true,
-              .clearColorValue = {0.025f, 0.025f, 0.025f},
-              .clearDepth = true,
-              .width = size.x,
-              .height = size.y});
-          if (frame->active)
-            draw->Draw(commands, resources, data.pages, data.textures, i, frame->views[i].ViewProjection());
-          commands.EndRendering();
-        });
-    colors.push_back({.view = view.id, .image = pass.color,
-                      .viewport = {0, 0, size.x, size.y},
-                      .format = colorFormat, .encoding = RenderColorEncoding::SRGB});
+    return m_device.CreateBuffer({.size = size, .usage = BufferUsage::Uniform,
+        .memory = {.requiredAccess = MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
   }
-  return result;
+
+  void Write(BufferHandle buffer, std::span<const std::byte> data)
+  {
+    auto mapped = m_device.MapMemory(buffer);
+    std::memcpy(mapped.data(), data.data(), data.size());
+    m_device.FlushMappedMemoryRange(buffer, 0, data.size());
+    m_device.UnmapMemory(buffer);
+  }
+
+  MaterialHandle LegacyMaterial(const Graph::MaterialSystem& materials, const MaterialHandle& source)
+  {
+    const auto id = source.GetID();
+    const auto revision = source.GetRevision();
+    if (const auto existing = m_legacy.find(id);
+        existing != m_legacy.end() && existing->second.first == revision)
+      return existing->second.second;
+
+    const auto legacy = LegacyAsset(source);
+    const auto factor = legacy.baseColorFactor;
+    auto material = materials.CreateMaterialInstance(
+        "lighthouse.unlit.standard", {{"Color", Vec3(factor)}, {"Opacity", factor.a}});
+    if (const auto texture = BaseColorTexture(source))
+    {
+      auto coordinates = source.GetTextureCoordinates("baseColor");
+      if (!coordinates && legacy.baseColorTexture)
+        coordinates = MaterialTextureCoordinates{.channel = legacy.baseColorTexture->texCoord};
+      material.SetTexture("baseColor", texture, coordinates);
+    }
+    return m_legacy.insert_or_assign(id, std::pair(revision, std::move(material))).first->second.second;
+  }
+
+  const Pipeline& GetPipeline(const Graph::MaterialSystem& materials,
+                             const std::shared_ptr<const Graph::Material>& graph, std::string_view shader)
+  {
+    if (const auto found = m_pipelines.find(graph); found != m_pipelines.end())
+      return *found->second;
+    auto module = materials.Compile(*graph);
+    if (module.domain != "lighthouse.surface" || module.shadingType != "lighthouse.unlit")
+      throw std::invalid_argument("Unlit render feature requires a Surface Unlit material");
+    std::string source = "import lighthouse_surface;\nimport " + module.evaluation.name +
+        ";\n#define LIGHTHOUSE_GRAPH_FRAGMENT\n";
+    source += R"(
+[[vk::binding(3, 0)]] StructuredBuffer<uint4> materialStorage;
+[[vk::binding(5, 0)]] StructuredBuffer<uint> materialOffsets;
+[[vk::binding(0, 1)]] Texture2D<float4> materialImages[];
+[[vk::binding(1, 1)]] SamplerState materialSamplers[];
+
+struct UnlitMaterialResources : IMaterialGpuResources
+{
+    uint4 ReadSlot(uint index) { return materialStorage[index]; }
+    float4 SampleTexture(uint2 reference, float2 uv)
+    {
+        return materialImages[NonUniformResourceIndex(reference.x)]
+            .Sample(materialSamplers[NonUniformResourceIndex(reference.y)], uv);
+    }
 }
+)";
+    source += shader;
+    module.dependencies.push_back(std::move(module.evaluation));
+
+    auto pipeline = std::make_unique<Pipeline>(m_device);
+    pipeline->fragment = m_device.CreateShaderModule(Extended::CompileSlang(
+        {"unlit_material", std::move(source)}, ShaderStage::Fragment, "GraphPS", module.dependencies));
+    pipeline->layout = m_device.CreatePipelineLayout(
+        {.sets = {m_setLayout, m_resolver->GetTable().GetNativeTable().GetLayout()}, .drawIndex = true});
+    pipeline->handle = m_device.CreatePipeline({.vertexShader = m_vertex, .fragmentShader = pipeline->fragment,
+        .vertexLayout = {.bindings = {{.stride = sizeof(MeshPage::Vertex)}}, .attributes = {
+            {.location = 0, .format = VertexFormat::Float3, .offset = offsetof(MeshPage::Vertex, position)},
+            {.location = 1, .format = VertexFormat::Float2, .offset = offsetof(MeshPage::Vertex, uv)},
+            {.location = 2, .format = VertexFormat::Float4, .offset = offsetof(MeshPage::Vertex, textureUV)}}},
+        .topology = PrimitiveTopology::TriangleList, .colorFormats = {colorFormat}, .depthFormat = depthFormat,
+        .layout = pipeline->layout, .depthStencil = {.depthTest = true, .depthWrite = true}});
+    if (!pipeline->handle)
+      throw std::runtime_error("Unlit pipeline creation failed");
+    return *m_pipelines.emplace(graph, std::move(pipeline)).first->second;
+  }
+
+  struct Object
+  {
+    MaterialHandle source, material;
+    std::shared_ptr<const Graph::MaterialInstance> instance;
+    const Pipeline* pipeline{};
+    std::shared_future<ResolvedMaterial> future;
+    std::uint64_t revision{};
+    bool failed{};
+  };
+
+  void RequestMaterial(Object& object)
+  {
+    object.future = m_resolver->Resolve(object.material);
+    object.revision = object.source.GetRevision();
+    object.failed = false;
+  }
+
+  struct Binding
+  {
+    DescriptorSetHandle set{};
+    BufferHandle offsets{};
+  };
+  struct Camera
+  {
+    BufferHandle buffer{};
+    std::vector<Binding> pages;
+  };
+
+  IRenderDevice& m_device;
+  std::shared_ptr<ResourceResolver> m_resolver;
+  DescriptorSetLayoutHandle m_setLayout{};
+  ShaderModuleHandle m_vertex{};
+  std::map<std::uint64_t, std::pair<std::uint64_t, MaterialHandle>> m_legacy;
+  std::vector<Object> m_objects;
+  std::vector<Camera> m_cameras;
+  std::map<std::shared_ptr<const Graph::Material>, std::unique_ptr<Pipeline>, std::owner_less<void>> m_pipelines;
+};
 } // namespace
 
 UnlitRenderFeature::UnlitRenderFeature(std::shared_ptr<SceneProvider> provider,
@@ -480,7 +354,61 @@ UnlitRenderFeature::UnlitRenderFeature(std::shared_ptr<SceneProvider> provider,
 
 RenderFeatureResult UnlitRenderFeature::BuildGraph(RenderFeatureBuildContext& context)
 {
-  return BuildSceneGraph(context, GetSceneProvider(), *m_materials);
+  RenderFeatureResult result;
+  auto& colors = result.outputs[ColorOutput];
+  auto pages = GetSceneProvider().BuildGraph({context.graph});
+  std::erase_if(pages, [](const MeshPage& page) { return page.draws.empty(); });
+  auto resolver = ResourceResolver::Acquire(context.device);
+  const auto uploads = resolver->BuildUploadGraph(context.graph);
+  auto draw = std::make_shared<UnlitDraw>(context.device, std::move(resolver));
+  draw->Initialize(*m_materials, pages, context.family.views.size());
+  for (std::size_t i = 0; i < context.family.views.size(); ++i)
+  {
+    const auto& view = context.family.views[i];
+    const auto size = view.resolution;
+    struct Pass
+    {
+      RenderGraphResource color, depth;
+      std::vector<MeshPage> pages;
+    };
+    const auto& pass = context.graph.AddPass<Pass>("Unlit",
+        [size, &pages, uploads](RenderGraph::Builder& builder, Pass& data)
+        {
+          builder.Read(uploads);
+          data.pages = pages;
+          for (auto& page : data.pages)
+          {
+            if (page.geometryUploads != kInvalidGraphResource)
+              builder.Read(page.geometryUploads);
+            if (page.vertices != kInvalidGraphResource)
+              page.vertices = builder.Read(page.vertices);
+            if (page.indices != kInvalidGraphResource)
+              page.indices = builder.Read(page.indices);
+            page.instances = builder.Read(page.instances);
+            page.transforms = builder.Read(page.transforms);
+          }
+          data.color = builder.Write(builder.Create<RenderGraphImage>("Unlit color",
+              {size.x, size.y, colorFormat,
+               ImageUsage::Sampled | ImageUsage::ColorAttachment | ImageUsage::TransferSource}));
+          data.depth = builder.Write(builder.Create<RenderGraphImage>("Unlit depth",
+              {size.x, size.y, depthFormat, ImageUsage::DepthAttachment}));
+        },
+        [draw, materials = m_materials, frame = context.frame, size, i](const Pass& data, FrameGraphPassResources& resources,
+                                               RenderGraphExecutePassContext& execute)
+        {
+          auto& commands = *execute.commandList;
+          commands.BeginRendering({
+              .colorAttachment = resources.get<RenderGraphImage>(data.color).viewHandle,
+              .depthAttachment = resources.get<RenderGraphImage>(data.depth).viewHandle,
+              .clearColor = true, .clearColorValue = {0.025f, 0.025f, 0.025f}, .clearDepth = true,
+              .width = size.x, .height = size.y});
+          if (frame->active)
+            draw->Draw(commands, resources, data.pages, i, frame->views[i].ViewProjection(), *materials);
+          commands.EndRendering();
+        });
+    colors.push_back({.view = view.id, .image = pass.color, .viewport = {0, 0, size.x, size.y},
+                      .format = colorFormat, .encoding = RenderColorEncoding::SRGB});
+  }
+  return result;
 }
-
 } // namespace Lighthouse

@@ -33,7 +33,7 @@ TextureResource TextureResource::FromData(ImageData image, SamplerDesc sampler)
   return TextureResource(MemoryTextureResource{std::make_shared<const ImageData>(std::move(image)), sampler});
 }
 
-ImageData TextureResource::Resolve() const
+ImageData TextureResource::Decode() const
 {
   const auto source = GetSource();
   if (const auto* memory = std::get_if<MemoryTextureResource>(&source))

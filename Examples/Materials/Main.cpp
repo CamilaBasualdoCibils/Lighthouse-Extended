@@ -202,11 +202,14 @@ int main()
   Lighthouse::Config config{.name = "Lighthouse Materials",
       .graphics = {.selection = Lighthouse::BackendSelection::FirstAvailable}};
   config.AddIOBackend<Lighthouse::GLFWBackend>();
-#ifdef LIGHTHOUSE_MATERIALS_OPENGL
-  config.AddRenderBackend<Lighthouse::OpenGLBackend>();
-#endif
+  config.graphics.requirements.Require(Lighthouse::GraphicsFeature::BindlessResources);
 #ifdef LIGHTHOUSE_MATERIALS_VULKAN
   config.AddRenderBackend<Lighthouse::VulkanBackend>();
 #endif
+  if (config.graphics.backends.empty())
+  {
+    std::cerr << "This Lighthouse Extended example requires a build with Vulkan bindless rendering.\n";
+    return 2;
+  }
   return Lighthouse::Run<MaterialsExample>(config);
 }

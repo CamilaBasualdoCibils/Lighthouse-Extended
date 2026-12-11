@@ -4,30 +4,37 @@
 #include <Lighthouse/Engine/Rendering/Graph/RenderGraph.hpp>
 #include <Lighthouse/Extended/Math/Types.hpp>
 #include <Lighthouse/Extended/Resources/Material.hpp>
+#include <Lighthouse/Extended/Rendering/Resources/ResolvedResources.hpp>
 #include <cstdint>
+#include <future>
 
 namespace Lighthouse
 {
 using MeshPageID = std::uint64_t;
 struct MeshPageStorage;
+class ResourceResolver;
 
 struct MeshPage
 {
-  struct Vertex
-  {
-    Vec3 position;
-    Vec2 uv;
-    Vec3 normal{0.0f};
-    Vec4 textureUV{0.0f};
-  };
+  using Vertex = ResolvedMeshVertex;
 
   struct Draw
   {
     std::uint32_t firstIndex, indexCount;
     MaterialHandle material;
+    std::shared_future<ResolvedMesh> geometry, wireGeometry;
+
+    static const ResolvedMesh* TryGet(const std::shared_future<ResolvedMesh>& future)
+    {
+      if (!future.valid() || future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        return nullptr;
+      try { return &future.get(); }
+      catch (const std::exception&) { return nullptr; }
+    }
   };
 
   MeshPageID id{};
+  RenderGraphResource geometryUploads{kInvalidGraphResource};
   RenderGraphResource vertices{kInvalidGraphResource};
   RenderGraphResource indices{kInvalidGraphResource};
   RenderGraphResource wireIndices{kInvalidGraphResource};
@@ -56,6 +63,7 @@ public:
 
 private:
   MeshPage m_page;
+  std::shared_ptr<ResourceResolver> m_resolver;
   bool m_wireframe;
 };
 } // namespace Lighthouse

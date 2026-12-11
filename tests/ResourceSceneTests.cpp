@@ -213,7 +213,7 @@ TEST(ResourceHandles, TextureBindingsAreSharedAndCpuOnly)
   EXPECT_EQ(alias.GetRevision(), 2u);
   EXPECT_EQ(texture.GetSampler().magnification, SamplerFilter::Nearest);
   EXPECT_EQ(std::get<FileTextureResource>(texture.GetSource()).file.path, "missing.png");
-  EXPECT_THROW(texture.Resolve(), std::runtime_error);
+  EXPECT_THROW(texture.Decode(), std::runtime_error);
   EXPECT_THROW(material.SetTexture("bad", {}), std::invalid_argument);
   EXPECT_EQ(material.GetRevision(), 2u);
   auto model = Resource::Model::FromData(Mesh3D{});
@@ -245,13 +245,13 @@ TEST(ResourceHandles, EmbeddedTextureLoadsItsGltfOnlyWhenResolved)
       << R"({"asset":{"version":"2.0"},"images":[{"uri":"data:image/png;base64,)"
       << data << R"("}],"textures":[{"source":0}],
                    "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]})";
-  EXPECT_EQ(texture.Resolve().GetResolution(), UVec2(2, 2));
+  EXPECT_EQ(texture.Decode().GetResolution(), UVec2(2, 2));
 
   const auto scene = Resource::LoadScene(path, {.materialImporter = SceneMaterialImport::ImportUnlit});
   const auto imported = scene.GetMaterials().at(0).GetTexture("baseColor");
   EXPECT_TRUE(std::holds_alternative<GLTFEmbeddedTextureResource>(imported.GetSource()));
-  EXPECT_EQ(imported.Resolve().GetResolution(), UVec2(2, 2));
-  EXPECT_THROW(Resource::LoadEmbeddedTexture(path, 1).Resolve(), std::out_of_range);
+  EXPECT_EQ(imported.Decode().GetResolution(), UVec2(2, 2));
+  EXPECT_THROW(Resource::LoadEmbeddedTexture(path, 1).Decode(), std::out_of_range);
 }
 
 TEST_F(ResourceSceneTest, CustomImporterReceivesGLBMetadataAndSharesReturnedHandles)
@@ -503,27 +503,27 @@ TEST_F(ResourceSceneTest, ForwardsTextureResolutionOptionsAndSeparatesColorUses)
   const auto scene = Resource::LoadScene(scenePath, options);
   const auto world = Scene::LoadScene(scenePath, options);
   EXPECT_EQ(world.Name(), "Texture options");
-  EXPECT_EQ(original.GetTextures().at(1).Resolve().GetResolution(), UVec2(4, 2));
-  EXPECT_EQ(scene.GetTextures().at(1).Resolve().GetResolution(), UVec2(2, 1));
+  EXPECT_EQ(original.GetTextures().at(1).Decode().GetResolution(), UVec2(4, 2));
+  EXPECT_EQ(scene.GetTextures().at(1).Decode().GetResolution(), UVec2(2, 1));
   EXPECT_NE(original.GetTextures().at(1), scene.GetTextures().at(1));
 
   // Repeated uses of one encoded texture share a handle within each color space.
   EXPECT_EQ(color, emissive);
   EXPECT_NE(color, data);
-  EXPECT_EQ(color.Resolve().GetData()[0], std::byte{188});
-  EXPECT_EQ(data.Resolve().GetData()[0], std::byte{128});
+  EXPECT_EQ(color.Decode().GetData()[0], std::byte{188});
+  EXPECT_EQ(data.Decode().GetData()[0], std::byte{128});
 
   std::filesystem::copy_file(std::filesystem::path(LIGHTHOUSE_TEST_SOURCE_DIR) / "tests/Fixtures/Decoder.png",
                              directory / "external.png");
-  EXPECT_EQ(original.GetTextures().at(0).Resolve().GetResolution(), UVec2(2, 2));
-  EXPECT_EQ(scene.GetTextures().at(0).Resolve().GetResolution(), UVec2(1, 1));
+  EXPECT_EQ(original.GetTextures().at(0).Decode().GetResolution(), UVec2(2, 2));
+  EXPECT_EQ(scene.GetTextures().at(0).Decode().GetResolution(), UVec2(1, 1));
   const auto standalone = Resource::LoadTexture(directory / "external.png", {},
       {.mipPolicy = MipPolicy::None}, TextureLoadOptions{.minResolution = 4});
-  const auto resized = standalone.Resolve();
+  const auto resized = standalone.Decode();
   EXPECT_EQ(resized.GetResolution(), UVec2(4, 4));
   EXPECT_FALSE(resized.generateMipmaps);
   const auto embedded = Resource::LoadEmbeddedTexture(scenePath, 1, {}, TextureLoadOptions{.minResolution = 8});
-  EXPECT_EQ(embedded.Resolve().GetResolution(), UVec2(8, 4));
+  EXPECT_EQ(embedded.Decode().GetResolution(), UVec2(8, 4));
 }
 
 TEST_F(ResourceSceneTest, ImportsPunctualLightsOnTheirSceneNodes)
@@ -573,4 +573,83 @@ TEST_F(ResourceSceneTest, ImportsPunctualLightsOnTheirSceneNodes)
     }
   }
   EXPECT_EQ(count, 3u);
+}
+
+TEST_F(ResourceSceneTest, ImportsGLTFSceneMoreThanOnceWithSharedResources)
+{
+  const auto path = directory / "helmet.gltf";
+  std::ofstream(path) << R"({
+    "asset":{"version":"2.0"},
+    "extensionsUsed":["KHR_lights_punctual"],
+    "extensions":{"KHR_lights_punctual":{"lights":[{"type":"point","intensity":4}]}},
+    "buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}],
+    "bufferViews":[{"buffer":0,"byteLength":36}],
+    "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+    "images":[{"uri":"keep-lazy.png"}],
+    "textures":[{"source":0}],
+    "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],
+    "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
+    "cameras":[{"type":"perspective","perspective":{"yfov":1.0,"znear":0.1}}],
+    "nodes":[{"name":"Helmet root","translation":[1,0,0],"children":[1]},
+             {"name":"Helmet mesh","translation":[0,2,0],"mesh":0,"camera":0,
+              "extensions":{"KHR_lights_punctual":{"light":0}}}],
+    "scenes":[{"nodes":[0]}]
+  })";
+
+  auto destination = Scene::LoadScene(directory / "model.gltf");
+  const auto source = Scene::LoadScene(path);
+  auto& target = destination.Registry();
+  const auto& original = source.Registry();
+  const auto anchor = target.view<EntityName>().front();
+  const auto sourceMesh = original.view<MeshRender>().front();
+  const auto sourceRoot = *original.get<Transform>(sourceMesh).GetParent();
+  const auto sourceRootMatrix = original.get<Transform>(sourceRoot).GetMatrix();
+  const auto sourceMeshMatrix = original.get<Transform>(sourceMesh).GetMatrix();
+
+  SceneImportOptions attached{.parent = anchor};
+  attached.transform.SetPos(Vec3(5, 0, 0));
+  const auto first = destination.Import(source, attached);
+  SceneImportOptions detached;
+  detached.transform.SetScale(Vec3(2, 3, 4));
+  detached.transform.SetPos(Vec3(0, 8, 0));
+  const auto second = destination.Import(source, detached);
+
+  ASSERT_EQ(first.rootEntities.size(), 1u);
+  ASSERT_EQ(second.rootEntities.size(), 1u);
+  ASSERT_EQ(first.entityMapping.size(), 2u);
+  ASSERT_EQ(second.entityMapping.size(), 2u);
+  const auto firstRoot = first.entityMapping.at(sourceRoot);
+  const auto secondRoot = second.entityMapping.at(sourceRoot);
+  ASSERT_EQ(first.rootEntities.front(), firstRoot);
+  ASSERT_EQ(second.rootEntities.front(), secondRoot);
+  EXPECT_NE(firstRoot, secondRoot);
+  EXPECT_EQ(target.get<EntityName>(anchor).value, "Root");
+  EXPECT_EQ(target.get<Transform>(firstRoot).GetParent(), anchor);
+  EXPECT_FALSE(target.get<Transform>(secondRoot).HasParent());
+  EXPECT_EQ(target.get<Transform>(firstRoot).GetMatrix(), attached.transform.GetMatrix() * sourceRootMatrix);
+  EXPECT_EQ(target.get<Transform>(secondRoot).GetMatrix(), detached.transform.GetMatrix() * sourceRootMatrix);
+
+  for (const auto* result : {&first, &second})
+  {
+    const auto imported = result->entityMapping.at(sourceMesh);
+    EXPECT_EQ(target.get<EntityName>(imported).value, "Helmet mesh");
+    EXPECT_EQ(target.get<Transform>(imported).GetParent(), result->rootEntities.front());
+    EXPECT_EQ(target.get<Transform>(imported).GetMatrix(), sourceMeshMatrix);
+    ASSERT_TRUE(target.all_of<Camera>(imported));
+    EXPECT_EQ(target.get<Light>(imported).intensity, 4.0f);
+
+    const auto& mesh = target.get<MeshRender>(imported);
+    const auto& sourceMeshRender = original.get<MeshRender>(sourceMesh);
+    EXPECT_EQ(mesh.mesh, sourceMeshRender.mesh);
+    EXPECT_EQ(mesh.material, sourceMeshRender.material);
+    EXPECT_EQ(mesh.material.GetGraphInstance(), sourceMeshRender.material.GetGraphInstance());
+    EXPECT_EQ(mesh.material.GetTexture("baseColor"), sourceMeshRender.material.GetTexture("baseColor"));
+  }
+
+  EXPECT_EQ(target.storage<EntityID>().free_list(), 5u);
+  EXPECT_EQ(original.storage<EntityID>()->free_list(), 2u);
+  EXPECT_FALSE(original.get<Transform>(sourceRoot).HasParent());
+  EXPECT_EQ(original.get<Transform>(sourceMesh).GetParent(), sourceRoot);
+  EXPECT_EQ(original.get<Transform>(sourceRoot).GetMatrix(), sourceRootMatrix);
+  EXPECT_EQ(original.get<Transform>(sourceMesh).GetMatrix(), sourceMeshMatrix);
 }

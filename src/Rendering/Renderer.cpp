@@ -72,6 +72,9 @@ void GraphOutputView::PrepareFrame()
 
 void Renderer::BuildGraph(TechniqueBuildContext& context)
 {
+  if (const auto capabilities = context.device.GetCapabilities(); !capabilities.bindlessResources)
+    throw std::runtime_error("Lighthouse Extended requires a Vulkan device with bindless descriptor indexing. "
+                             "Bindless rendering is unavailable on " + capabilities.deviceName);
   for (const auto& view : m_views)
     view->BuildGraph(context);
 }

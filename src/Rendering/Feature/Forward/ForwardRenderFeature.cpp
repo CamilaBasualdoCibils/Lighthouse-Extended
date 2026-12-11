@@ -1,7 +1,8 @@
 #include <Lighthouse/Extended/Rendering/Feature/Forward/ForwardRenderFeature.hpp>
 
 #include <Lighthouse/Extended/EmbeddedResources.hpp>
-#include "../../MaterialTextureBindings.hpp"
+#include <Lighthouse/Extended/Rendering/Resources/BindlessResourceTable.hpp>
+#include <Lighthouse/Extended/Rendering/Resources/ResourceResolver.hpp>
 #include <Lighthouse/Extended/Rendering/Shaders/SlangCompiler.hpp>
 
 #include <algorithm>
@@ -24,27 +25,6 @@ struct CameraData
 
 static_assert(sizeof(CameraData) == 80);
 
-std::vector<Vec4> PackParameters(const Graph::MaterialInstance& instance)
-{
-  std::vector<Vec4> values;
-  for (const auto& [name, parameter] : instance.GetMaterial()->parameters)
-    values.push_back(std::visit([](const auto& value) -> Vec4
-    {
-      using T = std::decay_t<decltype(value)>;
-      if constexpr (std::is_same_v<T, float>)
-        return {value, 0, 0, 0};
-      else if constexpr (std::is_same_v<T, Vec2>)
-        return {value, 0, 0};
-      else if constexpr (std::is_same_v<T, Vec3>)
-        return {value, 0};
-      else
-        return value;
-    }, instance.Get(name)));
-  if (values.empty())
-    values.emplace_back(0.0f);
-  return values;
-}
-
 struct Pipeline
 {
   explicit Pipeline(IRenderDevice& device) : device(device) {}
@@ -52,13 +32,11 @@ struct Pipeline
   {
     if (handle) device.DestroyPipeline(handle);
     if (layout) device.DestroyPipelineLayout(layout);
-    if (setLayout) device.DestroyDescriptorSetLayout(setLayout);
     if (fragment) device.DestroyModule(fragment);
   }
 
   IRenderDevice& device;
   ShaderModuleHandle fragment{};
-  DescriptorSetLayoutHandle setLayout{};
   PipelineLayoutHandle layout{};
   GraphicsPipelineHandle handle{};
 };
@@ -66,19 +44,21 @@ struct Pipeline
 class ForwardDraw
 {
 public:
-  explicit ForwardDraw(IRenderDevice& device) : m_device(device), m_textures(device) {}
+  ForwardDraw(IRenderDevice& device, std::shared_ptr<ResourceResolver> resolver)
+      : m_device(device), m_resolver(std::move(resolver)) {}
   ~ForwardDraw()
   {
     for (auto& camera : m_cameras)
     {
-      for (auto& draw : camera.draws)
+      for (auto& draw : camera.pages)
       {
         if (draw.set) m_device.DestroyDescriptorSet(draw.set);
-        if (draw.parameters) m_device.DestroyBuffer(draw.parameters);
+        if (draw.offsets) m_device.DestroyBuffer(draw.offsets);
       }
       if (camera.buffer) m_device.DestroyBuffer(camera.buffer);
     }
     m_pipelines.clear();
+    if (m_setLayout) m_device.DestroyDescriptorSetLayout(m_setLayout);
     if (m_vertex) m_device.DestroyModule(m_vertex);
   }
 
@@ -87,6 +67,16 @@ public:
   {
     if (viewCount == 0)
       return;
+    DescriptorSetLayoutDesc bindings{.bindings = {
+        {.binding = 0, .type = DescriptorType::UniformBuffer, .stages = ShaderStageFlags::Vertex | ShaderStageFlags::Fragment},
+        {.binding = 1, .type = DescriptorType::StorageBuffer, .stages = ShaderStageFlags::Vertex},
+        {.binding = 2, .type = DescriptorType::StorageBuffer, .stages = ShaderStageFlags::Vertex},
+        {.binding = 3, .type = DescriptorType::StorageBuffer, .stages = ShaderStageFlags::Fragment},
+        {.binding = 5, .type = DescriptorType::StorageBuffer, .stages = ShaderStageFlags::Fragment}}};
+    if (lightCount)
+      bindings.bindings.push_back({
+          .binding = 4, .type = DescriptorType::UniformBuffer, .stages = ShaderStageFlags::Fragment});
+    m_setLayout = m_device.CreateDescriptorSetLayout(bindings);
     const Extended::SlangSource shader{"forward_scene", ExtendedEmbedded::ReadText("forward/Scene.slang")};
     for (const auto& page : pages)
       for (const auto& draw : page.draws)
@@ -99,6 +89,7 @@ public:
         if (!m_vertex)
           m_vertex = m_device.CreateShaderModule(Extended::CompileSlang(shader, ShaderStage::Vertex, "ForwardVS"));
         object.pipeline = &GetPipeline(materials, object.instance->GetMaterial(), shader.source, lightCount);
+        RequestMaterial(object);
       }
     if (!m_vertex)
       return;
@@ -107,18 +98,14 @@ public:
     for (auto& camera : m_cameras)
     {
       camera.buffer = CreateUniform(sizeof(CameraData));
-      camera.draws.resize(m_objects.size());
-      for (std::size_t i = 0; i < m_objects.size(); ++i)
+      camera.pages.reserve(pages.size());
+      for (const auto& page : pages)
       {
-        const auto& object = m_objects[i];
-        if (!object.pipeline)
-          continue;
-        auto& draw = camera.draws[i];
-        auto values = PackParameters(*object.instance);
-        MaterialTextureBindings::AppendCoordinates(values, object.material);
-        draw.parameters = CreateUniform(values.size() * sizeof(Vec4));
-        draw.set = m_device.CreateDescriptorSet({object.pipeline->setLayout});
-        m_textures.Bind(draw.set, object.material);
+        auto& binding = camera.pages.emplace_back();
+        binding.offsets = m_device.CreateBuffer({.size = page.draws.size() * sizeof(std::uint32_t),
+            .usage = BufferUsage::Storage,
+            .memory = {.requiredAccess = MemoryAccess::CPUWrite | MemoryAccess::GPURead}});
+        binding.set = m_device.CreateDescriptorSet({m_setLayout});
       }
     }
   }
@@ -137,45 +124,84 @@ public:
       return resources.get<ImportedRenderGraphBuffer>(id).handle;
     };
     std::size_t objectIndex = 0;
+    std::size_t pageIndex = 0;
     for (const auto& page : pages)
     {
-      GraphicsPipelineHandle bound{};
+      const auto pageStart = objectIndex;
+      auto& binding = camera.pages.at(pageIndex++);
+      std::vector<std::uint32_t> offsets(page.draws.size(), UINT32_MAX);
+      BufferHandle materialBuffer{};
       for (std::uint32_t i = 0; i < page.draws.size(); ++i, ++objectIndex)
       {
-        const auto& object = m_objects[objectIndex];
+        auto& object = m_objects[objectIndex];
         if (!object.pipeline)
           continue;
-        auto& binding = camera.draws[objectIndex];
-        const auto& draw = page.draws[i];
-        if (binding.revision != draw.material.GetRevision())
+        if (object.revision != object.material.GetRevision())
+          RequestMaterial(object);
+        if (object.failed || object.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+          continue;
+        try
         {
-          auto values = PackParameters(*object.instance);
-          MaterialTextureBindings::AppendCoordinates(values, object.material);
-          m_textures.Bind(binding.set, object.material);
-          Write(binding.parameters, std::as_bytes(std::span(values)));
-          binding.revision = draw.material.GetRevision();
+          const auto& resolved = object.future.get();
+          materialBuffer = resolved.buffer;
+          offsets[i] = static_cast<std::uint32_t>(resolved.offset / Graph::MaterialGpuLayout::slotBytes);
         }
-        const std::array writes{
-            DescriptorWrite{.binding = 0, .resource = DescriptorBufferInfo{camera.buffer}},
-            DescriptorWrite{.binding = 1, .resource = DescriptorBufferInfo{buffer(page.instances)}},
-            DescriptorWrite{.binding = 2, .resource = DescriptorBufferInfo{buffer(page.transforms)}},
-            DescriptorWrite{.binding = 3, .resource = DescriptorBufferInfo{binding.parameters}}};
-        m_device.UpdateDescriptorSet(binding.set, writes);
-        if (lights != kInvalidGraphResource)
+        catch (const std::exception&)
         {
-          const DescriptorWrite lightBuffer{.binding = 4, .resource = DescriptorBufferInfo{buffer(lights)}};
-          m_device.UpdateDescriptorSet(binding.set, std::span(&lightBuffer, 1));
+          object.failed = true;
         }
+      }
+      if (!materialBuffer)
+        continue;
+
+      Write(binding.offsets, std::as_bytes(std::span(offsets)));
+      const std::array writes{
+          DescriptorWrite{.binding = 0, .resource = DescriptorBufferInfo{camera.buffer}},
+          DescriptorWrite{.binding = 1, .resource = DescriptorBufferInfo{buffer(page.instances)}},
+          DescriptorWrite{.binding = 2, .resource = DescriptorBufferInfo{buffer(page.transforms)}},
+          DescriptorWrite{.binding = 3, .resource = DescriptorBufferInfo{materialBuffer}},
+          DescriptorWrite{.binding = 5, .resource = DescriptorBufferInfo{binding.offsets}}};
+      m_device.UpdateDescriptorSet(binding.set, writes);
+      if (lights != kInvalidGraphResource)
+      {
+        const DescriptorWrite lightBuffer{.binding = 4, .resource = DescriptorBufferInfo{buffer(lights)}};
+        m_device.UpdateDescriptorSet(binding.set, std::span(&lightBuffer, 1));
+      }
+
+      GraphicsPipelineHandle bound{};
+      BufferHandle boundVertices{}, boundIndices{};
+      for (std::uint32_t i = 0; i < page.draws.size(); ++i)
+      {
+        if (offsets[i] == UINT32_MAX)
+          continue;
+        const auto& object = m_objects[pageStart + i];
         if (bound != object.pipeline->handle)
         {
           bound = object.pipeline->handle;
           commands.BindPipeline(bound);
-          commands.BindVertexBuffer(buffer(page.vertices), sizeof(MeshPage::Vertex));
-          commands.BindIndexBuffer(buffer(page.indices));
+          boundVertices = {};
+          boundIndices = {};
+          commands.BindDescriptorSet(0, binding.set);
+          commands.BindDescriptorSet(1, m_resolver->GetTable().GetNativeTable().GetSet());
         }
-        commands.BindDescriptorSet(0, binding.set);
+        const auto& draw = page.draws[i];
+        const auto* mesh = MeshPage::Draw::TryGet(draw.geometry);
+        if (draw.geometry.valid() && !mesh)
+          continue;
+        const auto vertexBuffer = mesh ? mesh->vertices : buffer(page.vertices);
+        const auto indexBuffer = mesh ? mesh->indices : buffer(page.indices);
+        if (boundVertices != vertexBuffer)
+        {
+          commands.BindVertexBuffer(vertexBuffer, sizeof(MeshPage::Vertex));
+          boundVertices = vertexBuffer;
+        }
+        if (boundIndices != indexBuffer)
+        {
+          commands.BindIndexBuffer(indexBuffer);
+          boundIndices = indexBuffer;
+        }
         commands.SetDrawIndex(i);
-        commands.DrawIndexedRange(draw.indexCount, draw.firstIndex, 0);
+        commands.DrawIndexedRange(mesh ? mesh->indexCount : draw.indexCount, mesh ? 0 : draw.firstIndex, 0);
       }
     }
   }
@@ -207,51 +233,35 @@ private:
         module.evaluation.name + ";\nimport " + model.implementation.name + ";\n"
         "#define LIGHTHOUSE_FORWARD_FRAGMENT\n#define LIGHTHOUSE_FORWARD_LIGHT_COUNT " +
         std::to_string(lightCount) + "\n#define LIGHTHOUSE_FORWARD_LIGHT_REGISTERS " +
-        std::to_string(4 * lightCount) + "\n"
-        + MaterialTextureBindings::Samplers(module.textureParameters) +
-        "struct ForwardParameters { float4 values[" +
-        std::to_string(std::max<std::size_t>(1, module.parameters.size()) + 2 * module.textureParameters.size()) +
-        "]; };\n[[vk::binding(3, 0)]] ConstantBuffer<ForwardParameters> parameters;\n"
-        "MaterialParameters LoadParameters(float4 textureUV) { MaterialParameters value;\n";
-    constexpr std::string_view swizzles[] = {".x", ".xy", ".xyz", ""};
-    std::size_t slot = 0;
-    for (const auto& [name, parameter] : module.parameters)
-      source += "value." + name + " = parameters.values[" + std::to_string(slot++) + "]" +
-          std::string(swizzles[static_cast<std::size_t>(parameter.type)]) + ";\n";
-    source += MaterialTextureBindings::LoadSamples(module.textureParameters, std::max<std::size_t>(1, slot));
-    source += "return value; }\n";
-    source += "float2 NormalCoordinates(float4 textureUV) {\n";
-    slot = std::max<std::size_t>(1, slot);
-    for (const auto& [name, parameter] : module.textureParameters)
+        std::to_string(4 * lightCount) + "\n";
+    source += R"(
+[[vk::binding(3, 0)]] StructuredBuffer<uint4> materialStorage;
+[[vk::binding(5, 0)]] StructuredBuffer<uint> materialOffsets;
+[[vk::binding(0, 1)]] Texture2D<float4> materialImages[];
+[[vk::binding(1, 1)]] SamplerState materialSamplers[];
+
+struct ForwardMaterialResources : IMaterialGpuResources
+{
+    uint4 ReadSlot(uint index) { return materialStorage[index]; }
+    float4 SampleTexture(uint2 reference, float2 uv)
     {
-      if (name == "normalTexture")
-      {
-        source += "float4 row = parameters.values[" + std::to_string(slot) + "];\n"
-            "float4 col = parameters.values[" + std::to_string(slot + 1) + "];\n"
-            "return TransformMaterialUV(textureUV, row, col); }\n";
-        break;
-      }
-      slot += 2;
+        return materialImages[NonUniformResourceIndex(reference.x)]
+            .Sample(materialSamplers[NonUniformResourceIndex(reference.y)], uv);
     }
-    if (!module.textureParameters.contains("normalTexture"))
-      source += "return textureUV.xy; }\n";
+}
+)";
+    const auto normal = module.textureParameters.find("normalTexture");
+    if (normal != module.textureParameters.end())
+      source += "#define LIGHTHOUSE_FORWARD_NORMAL_SLOT " +
+          std::to_string(module.GetGpuLayout().TextureSlot(std::distance(module.textureParameters.begin(), normal))) + "\n";
     source += shader;
     module.dependencies.push_back(std::move(module.evaluation));
 
     auto pipeline = std::make_unique<Pipeline>(m_device);
     pipeline->fragment = m_device.CreateShaderModule(Extended::CompileSlang(
         {"forward_material", std::move(source)}, ShaderStage::Fragment, "ForwardPS", module.dependencies));
-    DescriptorSetLayoutDesc bindings{.bindings = {
-        {.binding = 0, .type = DescriptorType::UniformBuffer, .stages = ShaderStageFlags::Vertex | ShaderStageFlags::Fragment},
-        {.binding = 1, .type = DescriptorType::StorageBuffer, .stages = ShaderStageFlags::Vertex},
-        {.binding = 2, .type = DescriptorType::StorageBuffer, .stages = ShaderStageFlags::Vertex},
-        {.binding = 3, .type = DescriptorType::UniformBuffer, .stages = ShaderStageFlags::Fragment}}};
-    if (lightCount)
-      bindings.bindings.push_back({
-          .binding = 4, .type = DescriptorType::UniformBuffer, .stages = ShaderStageFlags::Fragment});
-    MaterialTextureBindings::DeclareLayout(bindings, module.textureParameters);
-    pipeline->setLayout = m_device.CreateDescriptorSetLayout(bindings);
-    pipeline->layout = m_device.CreatePipelineLayout({.sets = {pipeline->setLayout}, .drawIndex = true});
+    pipeline->layout = m_device.CreatePipelineLayout(
+        {.sets = {m_setLayout, m_resolver->GetTable().GetNativeTable().GetLayout()}, .drawIndex = true});
     pipeline->handle = m_device.CreatePipeline({.vertexShader = m_vertex, .fragmentShader = pipeline->fragment,
         .vertexLayout = {.bindings = {{.stride = sizeof(MeshPage::Vertex)}}, .attributes = {
             {.location = 0, .format = VertexFormat::Float3, .offset = offsetof(MeshPage::Vertex, position)},
@@ -270,21 +280,32 @@ private:
     MaterialHandle material;
     std::shared_ptr<const Graph::MaterialInstance> instance;
     const Pipeline* pipeline{};
+    std::shared_future<ResolvedMaterial> future;
+    std::uint64_t revision{};
+    bool failed{};
   };
+
+  void RequestMaterial(Object& object)
+  {
+    object.future = m_resolver->Resolve(object.material);
+    object.revision = object.material.GetRevision();
+    object.failed = false;
+  }
+
   struct Binding
   {
     DescriptorSetHandle set{};
-    BufferHandle parameters{};
-    std::uint64_t revision{};
+    BufferHandle offsets{};
   };
   struct Camera
   {
     BufferHandle buffer{};
-    std::vector<Binding> draws;
+    std::vector<Binding> pages;
   };
 
   IRenderDevice& m_device;
-  MaterialTextureBindings m_textures;
+  std::shared_ptr<ResourceResolver> m_resolver;
+  DescriptorSetLayoutHandle m_setLayout{};
   ShaderModuleHandle m_vertex{};
   std::vector<Object> m_objects;
   std::vector<Camera> m_cameras;
@@ -310,7 +331,9 @@ RenderFeatureResult ForwardRenderFeature::BuildGraph(RenderFeatureBuildContext& 
   auto& colors = result.outputs[ColorOutput];
   auto pages = GetSceneProvider().BuildGraph({context.graph});
   std::erase_if(pages, [](const MeshPage& page) { return page.draws.empty(); });
-  auto draw = std::make_shared<ForwardDraw>(context.device);
+  auto resolver = ResourceResolver::Acquire(context.device);
+  const auto uploads = resolver->BuildUploadGraph(context.graph);
+  auto draw = std::make_shared<ForwardDraw>(context.device, std::move(resolver));
   const auto lights = GetSceneProvider().BuildLightGraph({context.graph});
   draw->Initialize(*m_materials, pages, lights.count, context.family.views.size());
   for (std::size_t i = 0; i < context.family.views.size(); ++i)
@@ -324,16 +347,21 @@ RenderFeatureResult ForwardRenderFeature::BuildGraph(RenderFeatureBuildContext& 
       LightPage lights;
     };
     const auto& pass = context.graph.AddPass<Pass>("Forward",
-        [size, &pages, &lights](RenderGraph::Builder& builder, Pass& data)
+        [size, &pages, &lights, uploads](RenderGraph::Builder& builder, Pass& data)
         {
+          builder.Read(uploads);
           data.pages = pages;
           data.lights = lights;
           if (lights.count)
             data.lights.buffer = builder.Read(lights.buffer);
           for (auto& page : data.pages)
           {
-            page.vertices = builder.Read(page.vertices);
-            page.indices = builder.Read(page.indices);
+            if (page.geometryUploads != kInvalidGraphResource)
+              builder.Read(page.geometryUploads);
+            if (page.vertices != kInvalidGraphResource)
+              page.vertices = builder.Read(page.vertices);
+            if (page.indices != kInvalidGraphResource)
+              page.indices = builder.Read(page.indices);
             page.instances = builder.Read(page.instances);
             page.transforms = builder.Read(page.transforms);
           }
